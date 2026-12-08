@@ -3590,8 +3590,6 @@ class _EmbeddedFieldEditor(QWidget):
         markdown: str,
         ensure_images_dir: Callable[[], Path] | None,
         images_dir: Path | None,
-        source_files_dir: Path | None,
-        show_source_files_button: bool,
         image_preview_width: int,
         open_task: Callable[[str], None] | None,
         on_save: Callable[[str], bool],
@@ -3606,8 +3604,6 @@ class _EmbeddedFieldEditor(QWidget):
             markdown=markdown,
             ensure_images_dir=ensure_images_dir,
             images_dir=images_dir,
-            source_files_dir=source_files_dir,
-            show_source_files_button=show_source_files_button,
             image_preview_width=image_preview_width,
             open_task=open_task,
         )
@@ -3723,21 +3719,11 @@ class _TaskDetailTab(QWidget):
         task_id = self._task.id
         if task_id is None:
             return self._placeholder("Заявка не сохранена")
-        files_dir: Path | None = None
-        if field == "description" and self._task.has_folder:
-            try:
-                files_dir = source_files_dir(
-                    self._service.task_folder_path(task_id)
-                )
-            except ServiceError:
-                files_dir = None
         return _EmbeddedFieldEditor(
             self,
             markdown=text,
             ensure_images_dir=lambda: self._ensure_images_dir(task_id),
             images_dir=images_dir,
-            source_files_dir=files_dir,
-            show_source_files_button=field == "description",
             image_preview_width=self._settings.image_preview_width,
             open_task=self._open_task,
             on_save=lambda md: self._save_field(task_id, field, md),
