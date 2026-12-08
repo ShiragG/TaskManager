@@ -2260,3 +2260,51 @@ def test_source_item_preview_dialog_add_button(qtbot):
     ok = box.button(QDialogButtonBox.StandardButton.Ok)
     assert ok is not None
     assert ok.text() == "Добавить"
+
+
+def test_non_modal_editor_title_includes_number(app_env, qtbot):
+    from taskmanager.ui.main_window import COL_COMMENT, COL_DESCRIPTION
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="123", description="d")
+    )
+    window.reload_projects()
+    table = window.current_table()
+    assert table is not None
+    row = _row_for_number(table, "123")
+    table.selectRow(row)
+
+    window._edit_selected_rich_field(COL_DESCRIPTION)
+    desc_key = (task.id, "description")
+    assert desc_key in window._non_modal_editors
+    desc_dialog = window._non_modal_editors[desc_key]
+    qtbot.addWidget(desc_dialog)
+    assert desc_dialog.windowTitle() == "Описание — №123"
+
+    window._edit_selected_rich_field(COL_COMMENT)
+    comment_key = (task.id, "comment")
+    assert comment_key in window._non_modal_editors
+    comment_dialog = window._non_modal_editors[comment_key]
+    qtbot.addWidget(comment_dialog)
+    assert comment_dialog.windowTitle() == "Комментарий — №123"
+
+
+def test_open_task_tab_in_dropdown_mode_builds(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import _TaskDetailTab
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="42", description="d")
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    assert window.tabs.count() == 2  # «Заявки» + вкладка задачи
+    widget = window.tabs.widget(1)
+    assert isinstance(widget, _TaskDetailTab)
+    assert widget._task.id == task.id

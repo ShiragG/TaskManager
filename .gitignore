@@ -177,6 +177,7 @@ output/
 *.exe
 /TaskManager
 taskmanager.db
+taskmanager.lock
 modules
 sounds
 .cursor

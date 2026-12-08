@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
 )
 
 from taskmanager.domain import (
+    PRIORITY_DEFAULT,
     PRIORITY_MAX,
     PRIORITY_MIN,
     WORKFLOW_STATUS_LABELS,
@@ -1109,7 +1110,7 @@ class MainWindow(QMainWindow):
             existing.activateWindow()
             return
         if column == COL_DESCRIPTION:
-            title = "Описание"
+            title = f"Описание — №{task.number}"
             html = task.description
             files_dir = (
                 source_files_dir(self.service.task_folder_path(task_id))
@@ -1118,7 +1119,7 @@ class MainWindow(QMainWindow):
             )
             show_files = True
         else:
-            title = "Комментарий"
+            title = f"Комментарий — №{task.number}"
             html = task.comment
             files_dir = None
             show_files = False
