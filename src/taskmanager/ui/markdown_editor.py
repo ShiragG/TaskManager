@@ -26,6 +26,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction,
     QBrush,
+    QCloseEvent,
     QColor,
     QContextMenuEvent,
     QFont,
@@ -39,6 +40,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPolygon,
+    QShortcut,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -57,14 +59,17 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QTextEdit,
-    QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -125,65 +130,134 @@ _FENCE_RE = re.compile(r"^```[^\n]*\n(.*)\n```$", re.DOTALL)
 # Background is the dialog surface (light #f1f5f9, dark #0f172a), not palette(window)
 # and not the main window's teal bar.
 _TOOLBAR_QSS_LIGHT = """
-QToolBar {
+#formatBar {
     background: #f1f5f9;
     border: none;
-    spacing: 4px;
     padding: 4px;
 }
-QToolBar QToolButton {
+#formatBar QToolButton {
     background: transparent;
     color: #0f172a;
     border: 1px solid transparent;
     border-radius: 3px;
     padding: 4px 8px;
 }
-QToolBar QToolButton:hover {
+#formatBar QToolButton:hover {
     background: #e2e8f0;
     border-color: #cbd5e1;
 }
-QToolBar QToolButton:pressed {
+#formatBar QToolButton:pressed {
     background: #cbd5e1;
 }
-QToolBar QToolButton:checked {
+#formatBar QToolButton:checked {
     background: #99f6e4;
     color: #0f172a;
     border-color: #0d9488;
 }
-QToolBar QToolButton:checked:hover {
+#formatBar QToolButton:checked:hover {
     background: #5eead4;
 }
 """
 _TOOLBAR_QSS_DARK = """
-QToolBar {
+#formatBar {
     background: #0f172a;
     border: none;
-    spacing: 4px;
     padding: 4px;
 }
-QToolBar QToolButton {
+#formatBar QToolButton {
     background: transparent;
     color: #e2e8f0;
     border: 1px solid transparent;
     border-radius: 3px;
     padding: 4px 8px;
 }
-QToolBar QToolButton:hover {
+#formatBar QToolButton:hover {
     background: #1e293b;
     border-color: #334155;
 }
-QToolBar QToolButton:pressed {
+#formatBar QToolButton:pressed {
     background: #334155;
 }
-QToolBar QToolButton:checked {
+#formatBar QToolButton:checked {
     background: #115e59;
     color: #ecfdf5;
     border-color: #2dd4bf;
 }
-QToolBar QToolButton:checked:hover {
+#formatBar QToolButton:checked:hover {
     background: #134e4a;
 }
 """
+
+
+class FlowLayout(QLayout):
+    """Wrap children to the next row when they no longer fit."""
+
+    def __init__(self, parent=None, spacing: int = 4) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+        self.setContentsMargins(2, 2, 2, 2)
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margin = self.contentsMargins()
+        return size + QSize(margin.left() + margin.right(), margin.top() + margin.bottom())
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        margin = self.contentsMargins()
+        effective = rect.adjusted(
+            margin.left(), margin.top(), -margin.right(), -margin.bottom()
+        )
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._spacing
+            if next_x - self._spacing > effective.right() + 1 and line_height > 0:
+                x = effective.x()
+                y = y + line_height + self._spacing
+                next_x = x + hint.width() + self._spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y() + margin.bottom()
 
 
 class MarkdownSourceEdit(QPlainTextEdit):
@@ -220,9 +294,10 @@ class MarkdownTextEdit(QTextEdit):
     stays ``![](.images/name)``.
     """
 
-    def __init__(self, on_image, parent=None) -> None:
+    def __init__(self, on_image, parent=None, open_task=None) -> None:
         super().__init__(parent)
         self._on_image = on_image
+        self._open_task_callback = open_task
         self._press_pos = None
         self._applying_chrome = False
         self._drag_resize: tuple[int, int] | None = None
@@ -233,6 +308,13 @@ class MarkdownTextEdit(QTextEdit):
         self.setMouseTracking(True)
         self.setPlaceholderText("Текст…")
         self.viewport().setMouseTracking(True)
+        self._open_task_shortcut: QShortcut | None = None
+        if open_task is not None:
+            self._open_task_shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
+            self._open_task_shortcut.setContext(
+                Qt.ShortcutContext.WidgetWithChildrenShortcut
+            )
+            self._open_task_shortcut.activated.connect(self._open_task_for_selection)
 
     def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
         return _can_insert_mime(self._on_image, source, super().canInsertFromMimeData)
@@ -245,6 +327,7 @@ class MarkdownTextEdit(QTextEdit):
         cursor = self.textCursor()
         position = cursor.position()
         anchor = cursor.anchor()
+        _drop_pasted_indents(self, min(anchor, position), max(anchor, position))
         _refresh_text_document(self)
         end = max(self.document().characterCount() - 1, 0)
         restored = self.textCursor()
@@ -352,7 +435,20 @@ class MarkdownTextEdit(QTextEdit):
             self._exec_menu(menu, event.globalPos())
             event.accept()
             return
+        if self._open_task_callback is not None and self.textCursor().hasSelection():
+            menu = self.createStandardContextMenu()
+            action = menu.addAction("Открыть заявку")
+            action.setShortcut(QKeySequence("Ctrl+O"))
+            action.triggered.connect(self._open_task_for_selection)
+            self._exec_menu(menu, event.globalPos())
+            event.accept()
+            return
         super().contextMenuEvent(event)
+
+    def _open_task_for_selection(self) -> None:
+        text = self.textCursor().selectedText().replace("\u2029", " ").strip()
+        if text and self._open_task_callback is not None:
+            self._open_task_callback(text)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -652,16 +748,22 @@ class MarkdownEditDialog(QDialog):
         show_source_files_button: bool = False,
         image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
         allow_images: bool = True,
+        on_save: Callable[[str], bool] | None = None,
+        open_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumSize(820, 468)
+        self.setMinimumSize(1100, 520)
         self.setStyleSheet("")
         self._allow_images = allow_images
         self._ensure_images_dir = ensure_images_dir
         self._images_dir = images_dir
         self._source_files_dir = source_files_dir
         self.source_files_button: QPushButton | None = None
+        self._on_save = on_save
+        self._last_saved = markdown or ""
+        self._dirty = False
+        self._save_button: QPushButton | None = None
 
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
@@ -673,10 +775,10 @@ class MarkdownEditDialog(QDialog):
         self.mode_combo.currentIndexChanged.connect(self._mode_chosen)
         header.addWidget(self.mode_combo)
 
-        toolbar = QToolBar()
-        toolbar.setMovable(False)
-        toolbar.setFloatable(False)
+        toolbar = QWidget()
+        toolbar.setObjectName("formatBar")
         self.toolbar = toolbar
+        self._format_flow = FlowLayout(toolbar)
         self._apply_toolbar_chrome()
         QGuiApplication.styleHints().colorSchemeChanged.connect(
             self._apply_toolbar_chrome
@@ -689,53 +791,50 @@ class MarkdownEditDialog(QDialog):
         for label, level in _HEADING_LABELS:
             self.heading_combo.addItem(label, level)
         self.heading_combo.currentIndexChanged.connect(self._heading_chosen)
-        toolbar.addWidget(self.heading_combo)
+        self._format_flow.addWidget(self.heading_combo)
         self.bold_action = self._add_format_action(
-            toolbar,
             "Ж",
             "Жирный",
             self._toggle_bold,
             shortcut=QKeySequence.StandardKey.Bold,
         )
         self.italic_action = self._add_format_action(
-            toolbar,
             "К",
             "Курсив",
             self._toggle_italic,
             shortcut=QKeySequence.StandardKey.Italic,
         )
         self.strike_action = self._add_format_action(
-            toolbar, "З", "Зачёркнутый", self._toggle_strike
+            "З", "Зачёркнутый", self._toggle_strike
         )
         self.code_action = self._add_format_action(
-            toolbar, "Код", "Код", self._toggle_code
+            "Код", "Код", self._toggle_code
         )
         self.quote_action = self._add_format_action(
-            toolbar, ">", "Цитата", self._toggle_quote
+            ">", "Цитата", self._toggle_quote
         )
         self.bullet_action = self._add_format_action(
-            toolbar, "•", "Маркированный список", self._toggle_bullet
+            "•", "Маркированный список", self._toggle_bullet
         )
         self.numbered_action = self._add_format_action(
-            toolbar, "1.", "Нумерованный список", self._toggle_numbered
+            "1.", "Нумерованный список", self._toggle_numbered
         )
         self.todo_action = self._add_format_action(
-            toolbar, "☐", "Список задач", self._toggle_todo
+            "☐", "Список задач", self._toggle_todo
         )
         self.link_action = self._add_format_action(
-            toolbar, "Ссылка", "Ссылка", self._insert_link, checkable=False
+            "Ссылка", "Ссылка", self._insert_link, checkable=False
         )
         self.image_action = None
         if allow_images:
             self.image_action = self._add_format_action(
-                toolbar,
                 "Рис.",
                 "Вставить изображение",
                 self._pick_image,
                 checkable=False,
             )
         self.table_action = self._add_format_action(
-            toolbar, "Таблица", "Таблица", self._insert_table, checkable=False
+            "Таблица", "Таблица", self._insert_table, checkable=False
         )
         header.addWidget(toolbar, 1)
 
@@ -749,7 +848,7 @@ class MarkdownEditDialog(QDialog):
         layout.addLayout(header)
 
         on_image = self.insert_image_bytes if allow_images else None
-        self.text_edit = MarkdownTextEdit(on_image)
+        self.text_edit = MarkdownTextEdit(on_image, open_task=open_task)
         self.text_edit.image_preview_width = image_preview_width
         self.source_edit = MarkdownSourceEdit(on_image)
         loaded = markdown or ""
@@ -764,14 +863,83 @@ class MarkdownEditDialog(QDialog):
         self.text_edit.currentCharFormatChanged.connect(self._sync_format_actions)
         self.text_edit.cursorPositionChanged.connect(self._sync_format_actions)
         self.source_edit.cursorPositionChanged.connect(self._sync_format_actions)
+        self.text_edit.textChanged.connect(self._update_dirty_state)
+        self.source_edit.textChanged.connect(self._update_dirty_state)
         self._sync_format_actions()
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
+        buttons = QDialogButtonBox()
+        if on_save is not None:
+            save_btn = buttons.addButton(
+                "Сохранить", QDialogButtonBox.ButtonRole.AcceptRole
+            )
+            save_btn.setObjectName("primaryButton")
+            save_btn.setDefault(True)
+            save_btn.clicked.connect(self._save_requested)
+            self._save_button = save_btn
+            close_btn = buttons.addButton(
+                "Закрыть", QDialogButtonBox.ButtonRole.RejectRole
+            )
+            close_btn.clicked.connect(self.close)
+            save_action = QAction(self)
+            save_action.setShortcut(QKeySequence.StandardKey.Save)
+            save_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            save_action.triggered.connect(self._save_requested)
+            self.addAction(save_action)
+            self._save_action = save_action
+        else:
+            buttons.setStandardButtons(
+                QDialogButtonBox.StandardButton.Ok
+                | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self._update_dirty_state()
+
+    def _update_dirty_state(self, *_args) -> None:
+        dirty = self.markdown != self._last_saved
+        self._dirty = dirty
+        if self._save_button is not None:
+            self._save_button.setEnabled(dirty)
+            self._save_button.setStyleSheet(
+                ""
+                if not dirty
+                else "background: #0d9488; color: #ffffff; font-weight: 600;"
+            )
+        base = self.windowTitle().rstrip(" *")
+        self.setWindowTitle(base + (" *" if dirty else ""))
+
+    def _save_requested(self, *_args) -> None:
+        if self._on_save is None:
+            return
+        markdown = self.markdown
+        if markdown == self._last_saved:
+            return
+        if not self._on_save(markdown):
+            return
+        self._last_saved = markdown
+        self._update_dirty_state()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._on_save is not None and self._dirty:
+            answer = QMessageBox.question(
+                self,
+                "Сохранить изменения?",
+                "Есть несохранённые изменения.",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if answer == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            if answer == QMessageBox.StandardButton.Save:
+                self._save_requested()
+                if self._dirty:
+                    event.ignore()
+                    return
+        super().closeEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -883,7 +1051,6 @@ class MarkdownEditDialog(QDialog):
 
     def _add_format_action(
         self,
-        toolbar: QToolBar,
         label: str,
         tip: str,
         slot,
@@ -899,7 +1066,10 @@ class MarkdownEditDialog(QDialog):
             action.setShortcut(shortcut)
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.addAction(action)
-        toolbar.addAction(action)
+        button = QToolButton()
+        button.setDefaultAction(action)
+        button.setAutoRaise(True)
+        self._format_flow.addWidget(button)
         return action
 
     def _showing_source(self) -> bool:
@@ -1015,6 +1185,10 @@ class MarkdownEditDialog(QDialog):
         if self._showing_source():
             self._toggle_source_code()
             return
+        selected = self.text_edit.textCursor().selectedText()
+        if "\u2029" in selected or "\u2028" in selected or "\n" in selected:
+            self._toggle_fence_blocks(_selected_blocks(self.text_edit))
+            return
         fmt = QTextCharFormat()
         if checked:
             fmt.setFontFamilies(["monospace"])
@@ -1038,6 +1212,20 @@ class MarkdownEditDialog(QDialog):
                 cursor.mergeCharFormat(fmt)
             return
         self.text_edit.mergeCurrentCharFormat(fmt)
+
+    def _toggle_fence_blocks(self, blocks) -> None:
+        """Wrap a multi-line selection in a fenced code block, or remove one."""
+        fenced = all(_is_fenced_code_block(block) for block in blocks)
+        cursor = self.text_edit.textCursor()
+        cursor.beginEditBlock()
+        for block in blocks:
+            if fenced:
+                _unfence_block(self.text_edit, block)
+            else:
+                _fence_block(self.text_edit, block)
+        cursor.endEditBlock()
+        _refresh_text_document(self.text_edit)
+        self._sync_format_actions()
 
     def _toggle_quote(self, checked: bool) -> None:
         if self._showing_source():
@@ -1194,6 +1382,7 @@ class MarkdownEditRow(QWidget):
         show_source_files_button: bool = False,
         image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
         allow_images: bool = True,
+        open_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._title = title
@@ -1203,6 +1392,7 @@ class MarkdownEditRow(QWidget):
         self.source_files_dir = source_files_dir
         self.show_source_files_button = show_source_files_button
         self.allow_images = allow_images
+        self._open_task = open_task
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.edit = QLineEdit(markdown or "")
@@ -1229,6 +1419,7 @@ class MarkdownEditRow(QWidget):
             show_source_files_button=self.show_source_files_button,
             image_preview_width=self.image_preview_width,
             allow_images=self.allow_images,
+            open_task=self._open_task,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.edit.setText(dialog.markdown)
@@ -1558,6 +1749,35 @@ def _text_format_flags(dialog: MarkdownEditDialog) -> list[tuple[QAction, bool]]
     ]
 
 
+def _drop_pasted_indents(edit: QTextEdit, start: int, end: int) -> None:
+    """Reset paragraph indentation introduced by a paste (never list/table/heading)."""
+    if start > end:
+        start, end = end, start
+    block = edit.document().findBlock(start)
+    while block.isValid() and block.position() <= end:
+        _reset_block_indent(edit, block)
+        block = block.next()
+
+
+def _reset_block_indent(edit: QTextEdit, block) -> None:
+    fmt = block.blockFormat()
+    if (
+        fmt.textIndent() == 0
+        and fmt.leftMargin() == 0
+        and fmt.rightMargin() == 0
+    ):
+        return
+    if block.textList() is not None or fmt.headingLevel():
+        return
+    if QTextCursor(block).currentTable() is not None:
+        return
+    fmt.setIndent(0)
+    fmt.setTextIndent(0)
+    fmt.setLeftMargin(0)
+    fmt.setRightMargin(0)
+    QTextCursor(block).setBlockFormat(fmt)
+
+
 def _strip_editor_trailing_spaces(edit: QTextEdit) -> None:
     """Drop the single trailing space Qt inserts when HTML is loaded."""
     document = edit.document()
@@ -1854,6 +2074,7 @@ def _normalized_format(
             updated.clearProperty(QTextFormat.Property.FontPointSize)
     updated.setFontItalic(italic)
     updated.setFontStrikeOut(strike)
+    updated.setFontUnderline(False)
     if href.startswith("tm-task:"):
         updated.setForeground(QBrush(Qt.BrushStyle.NoBrush))
     elif href:
@@ -1869,6 +2090,8 @@ def _format_face_matches(current: QTextCharFormat, updated: QTextCharFormat) -> 
     if current.fontItalic() != updated.fontItalic():
         return False
     if current.fontStrikeOut() != updated.fontStrikeOut():
+        return False
+    if current.fontUnderline() != updated.fontUnderline():
         return False
     if _font_family(current) != _font_family(updated):
         return False
@@ -2269,6 +2492,52 @@ def _set_inline_code_fill(block, fill: QColor) -> None:
         updated = QTextCharFormat(fmt)
         updated.setBackground(_brush(color))
         cursor.setCharFormat(updated)
+
+
+def _mono_char_format(edit: QTextEdit, *, on: bool) -> QTextCharFormat:
+    """Monospace (on) or the editor body font (off), no background."""
+    fmt = QTextCharFormat()
+    if on:
+        fmt.setFontFamilies(["monospace"])
+        fmt.setFontFixedPitch(True)
+    else:
+        fmt.setFontFamilies([edit.font().family() or "Sans Serif"])
+        fmt.setFontFixedPitch(False)
+    fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+    return fmt
+
+
+def _fence_block(edit: QTextEdit, block) -> None:
+    """Mark a block as fenced code; ``_normalize_editor_fonts`` fills the rest."""
+    cursor = QTextCursor(block)
+    cursor.setBlockCharFormat(_mono_char_format(edit, on=True))
+
+
+def _unfence_block(edit: QTextEdit, block) -> None:
+    """Return a fenced block to normal body text, dropping the mono face."""
+    cursor = QTextCursor(block)
+    cursor.setBlockCharFormat(_mono_char_format(edit, on=False))
+    family = edit.font().family() or "Sans Serif"
+    pending = []
+    iterator = block.begin()
+    while not iterator.atEnd():
+        fragment = iterator.fragment()
+        iterator += 1
+        if not fragment.isValid() or not fragment.text():
+            continue
+        fmt = fragment.charFormat()
+        if fmt.isImageFormat() or not _is_mono_format(fmt):
+            continue
+        pending.append((fragment.position(), fragment.length(), fmt))
+    for position, length, fmt in pending:
+        positioned = QTextCursor(edit.document())
+        positioned.setPosition(position)
+        positioned.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+        updated = QTextCharFormat(fmt)
+        updated.setFontFamilies([family])
+        updated.setFontFixedPitch(False)
+        updated.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+        positioned.setCharFormat(updated)
 
 
 def _brush(color: QColor | None) -> QBrush:

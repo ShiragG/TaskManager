@@ -735,7 +735,7 @@ def _type_minus(qtbot, edit, count: int) -> None:
 
 
 def _toolbar_background(qss: str) -> str:
-    return qss.split("QToolBar {", 1)[1].split("}", 1)[0]
+    return qss.split("#formatBar {", 1)[1].split("}", 1)[0]
 
 
 def _horizontal_rules(edit) -> list:
@@ -1352,3 +1352,159 @@ def test_editor_without_images_drops_paste_and_hides_the_button(qtbot):
     typed.set_markdown_mode(False)
     assert "![](" not in typed.markdown
     assert "слово" in typed.markdown
+
+
+def test_write_through_save_and_dirty_indicator(qtbot):
+    saved: list[str] = []
+    dialog = MarkdownEditDialog(
+        markdown="текст", on_save=lambda md: (saved.append(md) or True)
+    )
+    qtbot.addWidget(dialog)
+    assert dialog._save_button is not None
+    assert not dialog._save_button.isEnabled()
+    assert not dialog._dirty
+    assert dialog.windowTitle() == "Текст"
+
+    cursor = dialog.text_edit.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    dialog.text_edit.setTextCursor(cursor)
+    dialog.text_edit.insertPlainText(" добавка")
+    assert dialog._dirty
+    assert dialog._save_button.isEnabled()
+    assert dialog.windowTitle() == "Текст *"
+
+    dialog._save_requested()
+    assert saved == ["текст добавка"]
+    assert not dialog._dirty
+    assert not dialog._save_button.isEnabled()
+    assert dialog.windowTitle() == "Текст"
+
+
+def test_write_through_save_failure_keeps_dirty(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from taskmanager.ui import markdown_editor as me_mod
+
+    dialog = MarkdownEditDialog(markdown="текст", on_save=lambda md: False)
+    qtbot.addWidget(dialog)
+    dialog.text_edit.insertPlainText(" x")
+    assert dialog._dirty
+    dialog._save_requested()
+    assert dialog._dirty
+    assert dialog._save_button.isEnabled()
+    # Let teardown close the dirty dialog without blocking on the prompt.
+    monkeypatch.setattr(
+        me_mod.QMessageBox,
+        "question",
+        lambda *a, **k: QMessageBox.StandardButton.Discard,
+    )
+
+
+def test_paste_drops_underline_and_indent_keeps_bold(qtbot):
+    from PySide6.QtCore import QMimeData
+
+    dialog = MarkdownEditDialog(markdown="")
+    qtbot.addWidget(dialog)
+    edit = dialog.text_edit
+    mime = QMimeData()
+    mime.setHtml(
+        '<p style="margin-left: 48px"><u>подчёркнутый</u> <b>жирный</b></p>'
+    )
+    edit.insertFromMimeData(mime)
+    block = _block_with_text(edit, "подчёркнутый")
+    assert block is not None
+    assert block.blockFormat().leftMargin() == 0
+    assert block.blockFormat().textIndent() == 0
+
+    def fragment_format(needle: str):
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid() and needle in fragment.text():
+                return fragment.charFormat()
+            iterator += 1
+        return None
+
+    underline_fmt = fragment_format("подчёркнутый")
+    assert underline_fmt is not None
+    assert underline_fmt.fontUnderline() is False
+    bold_fmt = fragment_format("жирный")
+    assert bold_fmt is not None
+    assert bold_fmt.fontWeight() >= 700
+
+
+def test_close_event_prompt_branches(qtbot, monkeypatch):
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QMessageBox
+
+    from taskmanager.ui import markdown_editor as me_mod
+
+    saved: list[str] = []
+    dialog = MarkdownEditDialog(
+        markdown="текст", on_save=lambda md: (saved.append(md) or True)
+    )
+    qtbot.addWidget(dialog)
+    cursor = dialog.text_edit.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    dialog.text_edit.setTextCursor(cursor)
+    dialog.text_edit.insertPlainText(" x")
+    assert dialog._dirty
+
+    # Cancel keeps the dialog open (event ignored).
+    monkeypatch.setattr(
+        me_mod.QMessageBox,
+        "question",
+        lambda *a, **k: QMessageBox.StandardButton.Cancel,
+    )
+    event = QCloseEvent()
+    dialog.closeEvent(event)
+    assert not event.isAccepted()
+    assert dialog._dirty
+
+    # Discard closes without saving.
+    monkeypatch.setattr(
+        me_mod.QMessageBox,
+        "question",
+        lambda *a, **k: QMessageBox.StandardButton.Discard,
+    )
+    event = QCloseEvent()
+    dialog.closeEvent(event)
+    assert event.isAccepted()
+    assert saved == []
+
+    # Save writes and then closes.
+    monkeypatch.setattr(
+        me_mod.QMessageBox,
+        "question",
+        lambda *a, **k: QMessageBox.StandardButton.Save,
+    )
+    event = QCloseEvent()
+    dialog.closeEvent(event)
+    assert event.isAccepted()
+    assert saved == ["текст x"]
+    assert not dialog._dirty
+
+
+def test_open_task_shortcut_only_when_callback_set(qtbot):
+    plain = MarkdownEditDialog(markdown="текст")
+    qtbot.addWidget(plain)
+    assert plain.text_edit._open_task_shortcut is None
+    assert plain.text_edit._open_task_callback is None
+
+    opened: list[str] = []
+    callback = opened.append
+    with_cb = MarkdownEditDialog(markdown="текст", open_task=callback)
+    qtbot.addWidget(with_cb)
+    assert with_cb.text_edit._open_task_shortcut is not None
+    assert with_cb.text_edit._open_task_callback is callback
+
+
+def test_open_task_for_selection_invokes_callback(qtbot):
+    opened: list[str] = []
+    dialog = MarkdownEditDialog(markdown="№123", open_task=opened.append)
+    qtbot.addWidget(dialog)
+    edit = dialog.text_edit
+    _select_all(edit)
+    assert edit.textCursor().hasSelection()
+    edit._open_task_for_selection()
+    assert opened == ["№123"]

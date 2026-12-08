@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import html
 import logging
 import os
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, Qt, QThread, QTimer
+from PySide6.QtCore import QModelIndex, QItemSelectionModel, Qt, QThread, QTimer
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -24,9 +26,14 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QColorDialog,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -34,10 +41,13 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSystemTrayIcon,
+    QTabBar,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -60,6 +70,7 @@ from taskmanager.domain import (
     priority_color_hex,
     truncate_plain,
 )
+from taskmanager.domain.markdown_body import preview_html, render_markdown
 from taskmanager.infrastructure.filesystem import source_files_dir
 from taskmanager.infrastructure.logging_setup import setup_logging
 from taskmanager.infrastructure.platform_open import PlatformOpenError, open_target
@@ -67,6 +78,7 @@ from taskmanager.services.excel_export import ExcelExportError, export_tasks_to_
 from taskmanager.services.hotkeys import normalize_hotkeys
 from taskmanager.services.settings_service import (
     BASE_COLOR_NAMES,
+    PROJECT_DISPLAY_DROPDOWN,
     Settings,
     SettingsStore,
     source_status_mark_color,
@@ -209,6 +221,17 @@ class SortableItem(QTableWidgetItem):
         return super().__lt__(other)
 
 
+def _first_number_token(text: str) -> str:
+    """First whitespace token of selected text, stripped of punctuation/№."""
+    tokens = text.split()
+    if not tokens:
+        return ""
+    token = tokens[0].strip("«»\"'()[]{}.,;:！？!? ")
+    while token and token[0] in "№#":
+        token = token[1:].lstrip()
+    return token.strip()
+
+
 def _paint_menu_colors(widget: QWidget, background: str, foreground: str) -> None:
     palette = widget.palette()
     palette.setColor(QPalette.ColorRole.Window, QColor(background))
@@ -319,6 +342,10 @@ class MainWindow(QMainWindow):
         self._notify_popup: ReminderNotifyDialog | None = None
         self._notify_queue: list[tuple] = []
         self._notify_over_editor = False
+        self._dropdown_mode = False
+        self._project_table: QTableWidget | None = None
+        self._task_tab_close_connected = False
+        self._non_modal_editors: dict[tuple[int, str], MarkdownEditDialog] = {}
 
         self.setWindowTitle("TaskManager")
         self.resize(1360, 640)
@@ -429,6 +456,20 @@ class MainWindow(QMainWindow):
         palette_row.addStretch()
         layout.addLayout(palette_row)
         self._rebuild_color_palette()
+
+        self._project_bar = QWidget()
+        project_bar_layout = QHBoxLayout(self._project_bar)
+        project_bar_layout.setContentsMargins(0, 0, 0, 0)
+        project_bar_layout.addWidget(QLabel("Проект:"))
+        self.project_combo = QComboBox()
+        self.project_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.project_combo.currentIndexChanged.connect(self._on_project_combo_changed)
+        project_bar_layout.addWidget(self.project_combo, 1)
+        project_bar_layout.addStretch()
+        layout.addWidget(self._project_bar)
+        self._project_bar.hide()
 
         self.tabs = QTabWidget()
         self.tabs.setTabsClosable(False)
@@ -647,6 +688,19 @@ class MainWindow(QMainWindow):
     # --- data loading ---
 
     def reload_projects(self) -> None:
+        if self.settings.project_display_mode == PROJECT_DISPLAY_DROPDOWN:
+            self._reload_dropdown()
+        else:
+            self._reload_tabs()
+
+    def _reload_tabs(self) -> None:
+        self._dropdown_mode = False
+        self._project_table = None
+        self._project_bar.hide()
+        self.tabs.setTabsClosable(False)
+        if self._task_tab_close_connected:
+            self.tabs.tabCloseRequested.disconnect(self._on_task_tab_close_requested)
+            self._task_tab_close_connected = False
         current_id = self.current_project_id()
         self.tabs.blockSignals(True)
         self.tabs.tabBar().blockSignals(True)
@@ -667,11 +721,92 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(0)
         self.reload_current_tab()
 
+    def _reload_dropdown(self) -> None:
+        self._dropdown_mode = True
+        self._project_bar.show()
+        previous_id = self.current_project_id()
+        projects = self.service.list_projects()
+
+        self.project_combo.blockSignals(True)
+        self.project_combo.clear()
+        for project in projects:
+            self.project_combo.addItem(project.name, project.id)
+        self.project_combo.blockSignals(False)
+
+        self.tabs.setTabsClosable(True)
+        if not self._task_tab_close_connected:
+            self.tabs.tabCloseRequested.connect(self._on_task_tab_close_requested)
+            self._task_tab_close_connected = True
+        self._rebuild_task_tabs(previous_id)
+
+    def _rebuild_task_tabs(self, project_id: int | None) -> None:
+        """Rebuild the dropdown-mode tab bar: permanent «Заявки» + task tabs."""
+        self.tabs.blockSignals(True)
+        self.tabs.tabBar().blockSignals(True)
+        self.tabs.clear()
+        self._project_table = self._make_table(None)
+        self.tabs.addTab(self._project_table, "Заявки")
+        self.tabs.tabBar().setTabData(0, None)
+        close_btn = self.tabs.tabBar().tabButton(
+            0, QTabBar.ButtonPosition.RightSide
+        )
+        if close_btn is not None:
+            self.tabs.tabBar().setTabButton(
+                0, QTabBar.ButtonPosition.RightSide, None
+            )
+        self.tabs.tabBar().blockSignals(False)
+        self.tabs.blockSignals(False)
+        # Select the project (preserve previous selection if still present)
+        target = project_id
+        if target is None:
+            first = self.service.list_projects()
+            if first:
+                target = first[0].id
+        idx = self.project_combo.findData(target)
+        self.project_combo.blockSignals(True)
+        self.project_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.project_combo.blockSignals(False)
+        self._fill_project_table()
+
+    def _on_project_combo_changed(self, _index: int) -> None:
+        if not self._dropdown_mode:
+            return
+        self._fill_project_table()
+
+    def _on_task_tab_close_requested(self, index: int) -> None:
+        if index <= 0:
+            return
+        self.tabs.removeTab(index)
+
+    def _fill_project_table(self) -> None:
+        if not self._dropdown_mode or self._project_table is None:
+            return
+        project_id = self.current_project_id()
+        if project_id is None:
+            self._update_selection_counter()
+            return
+        project = next(
+            (p for p in self.service.list_projects() if p.id == project_id),
+            None,
+        )
+        if project is None:
+            self.reload_projects()
+            return
+        section, order = _sort_indicator(project)
+        header = self._project_table.horizontalHeader()
+        header.blockSignals(True)
+        header.setSortIndicator(section, order)
+        header.blockSignals(False)
+        self._fill_table(self._project_table, project)
+
     # Alias used by older tests
     def reload_directories(self) -> None:
         self.reload_projects()
 
     def reload_current_tab(self) -> None:
+        if self._dropdown_mode:
+            self._fill_project_table()
+            return
         idx = self.tabs.currentIndex()
         if idx < 0:
             self._update_selection_counter()
@@ -941,6 +1076,11 @@ class MainWindow(QMainWindow):
     def _on_table_double_clicked(self, index: QModelIndex) -> None:
         if not index.isValid():
             return
+        if self._dropdown_mode:
+            task_id = self._require_single_task_id()
+            if task_id is not None:
+                self._open_task_tab(task_id)
+            return
         if index.column() in (COL_DESCRIPTION, COL_COMMENT):
             self._edit_selected_rich_field(index.column())
         else:
@@ -960,6 +1100,14 @@ class MainWindow(QMainWindow):
         except ServiceError as exc:
             QMessageBox.warning(self, "Ошибка", str(exc))
             return
+        field = "description" if column == COL_DESCRIPTION else "comment"
+        key = (task_id, field)
+        existing = self._non_modal_editors.get(key)
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
         if column == COL_DESCRIPTION:
             title = "Описание"
             html = task.description
@@ -974,6 +1122,8 @@ class MainWindow(QMainWindow):
             html = task.comment
             files_dir = None
             show_files = False
+        if not self._make_room_for_editor():
+            return
         dialog = MarkdownEditDialog(
             self,
             title=title,
@@ -983,17 +1133,86 @@ class MainWindow(QMainWindow):
             source_files_dir=files_dir,
             show_source_files_button=show_files,
             image_preview_width=self.settings.image_preview_width,
+            on_save=lambda md, tid=task_id, fld=field: self._save_non_modal_editor(
+                tid, fld, md
+            ),
+            open_task=self.open_task_by_number,
         )
-        if dialog.exec() != MarkdownEditDialog.DialogCode.Accepted:
+        self._register_non_modal_editor(key, dialog)
+        dialog.show()
+
+    def _make_room_for_editor(self) -> bool:
+        """Close the oldest open editor when the limit is reached.
+
+        Returns False when the oldest editor refused to close (unsaved changes).
+        """
+        limit = self.settings.non_modal_editor_limit
+        while len(self._non_modal_editors) >= limit:
+            oldest_key = next(iter(self._non_modal_editors))
+            oldest = self._non_modal_editors[oldest_key]
+            oldest.close()
+            if oldest_key in self._non_modal_editors:
+                return False
+        return True
+
+    def _register_non_modal_editor(
+        self, key: tuple[int, str], dialog: MarkdownEditDialog
+    ) -> None:
+        self._non_modal_editors[key] = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(
+            lambda _obj=None, k=key: self._non_modal_editors.pop(k, None)
+        )
+
+    def _save_non_modal_editor(self, task_id: int, field: str, markdown: str) -> bool:
+        try:
+            if field == "description":
+                description = self._html_with_inline_images(task_id, markdown)
+                comment = None
+            else:
+                description = None
+                comment = self._html_with_inline_images(task_id, markdown)
+            self.service.update_task(
+                task_id,
+                UpdateTaskRequest(description=description, comment=comment),
+            )
+        except ServiceError as exc:
+            logger.debug("Non-modal editor save failed id=%s: %s", task_id, exc)
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return False
+        self._reload_preserving_selection()
+        return True
+
+    def _reload_preserving_selection(self) -> None:
+        ids = set(self.selected_task_ids())
+        self.reload_current_tab()
+        table = self.current_table()
+        if table is None or not ids:
             return
-        if column == COL_DESCRIPTION:
-            self._save_task_html(task_id, description=dialog.markdown)
-        else:
-            self._save_task_html(task_id, comment=dialog.markdown)
+        model = table.model()
+        if model is None:
+            return
+        selection = table.selectionModel()
+        if selection is None:
+            return
+        flags = (
+            QItemSelectionModel.SelectionFlag.Select
+            | QItemSelectionModel.SelectionFlag.Rows
+        )
+        for row in range(table.rowCount()):
+            item = table.item(row, COL_NUMBER)
+            if item is None:
+                continue
+            value = item.data(TASK_ID_ROLE)
+            if value is not None and int(value) in ids:
+                selection.select(model.index(row, COL_NUMBER), flags)
 
     # --- selection helpers ---
 
     def current_project_id(self) -> int | None:
+        if self._dropdown_mode:
+            data = self.project_combo.currentData()
+            return int(data) if data is not None else None
         idx = self.tabs.currentIndex()
         if idx < 0:
             return None
@@ -1004,6 +1223,8 @@ class MainWindow(QMainWindow):
         return self.current_project_id()
 
     def current_table(self) -> QTableWidget | None:
+        if self._dropdown_mode:
+            return self._project_table
         widget = self.tabs.currentWidget()
         return widget if isinstance(widget, QTableWidget) else None
 
@@ -1394,6 +1615,124 @@ class MainWindow(QMainWindow):
                 ids.append(task_id)
         return ids
 
+    def open_task_by_number(self, text: str) -> None:
+        """Open a related task by its number (selected text), or offer Import."""
+        number = _first_number_token(text)
+        if not number:
+            return
+        matches = self._find_tasks_by_number(number)
+        if matches:
+            self._reveal_or_pick(matches)
+            return
+        self._open_source_item_by_number(number)
+
+    def _find_tasks_by_number(self, number: str) -> list[tuple[int, Task, Project]]:
+        projects = self.service.list_projects()
+        current_id = self.current_project_id()
+        ordered = sorted(
+            projects,
+            key=lambda p: (0 if p.id == current_id else 1, p.id or 0),
+        )
+        matches: list[tuple[int, Task, Project]] = []
+        for project in ordered:
+            if project.id is None:
+                continue
+            task = self.service.repo.find_task_by_number(project.id, number)
+            if task is not None and task.id is not None:
+                matches.append((project.id, task, project))
+        return matches
+
+    def _reveal_or_pick(self, matches: list[tuple[int, Task, Project]]) -> None:
+        if len(matches) == 1:
+            self.reveal_task(matches[0][1].id)
+            return
+        items = [f"{project.name} — №{task.number}" for _pid, task, project in matches]
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Открыть заявку",
+            "Найдено несколько заявок с этим номером:",
+            items,
+            0,
+            False,
+        )
+        if not ok:
+            return
+        self.reveal_task(matches[items.index(choice)][1].id)
+
+    def _open_source_item_by_number(self, number: str) -> None:
+        if self.source_host is None:
+            return
+        from taskmanager.services.source_protocol import SourceModuleError
+
+        for loaded in self.source_host.enabled_modules():
+            module_id = loaded.config.module_id
+            if not module_id:
+                continue
+            try:
+                draft = self.source_host.get_item(module_id, number)
+            except SourceModuleError:
+                continue
+            self._preview_source_item(module_id, draft)
+            return
+        QMessageBox.information(
+            self, "Открыть заявку", f"Заявка «{number}» не найдена"
+        )
+
+    def _preview_source_item(self, module_id: str, draft) -> None:
+        preview = _SourceItemPreviewDialog(draft, self)
+        if preview.exec() != QDialog.DialogCode.Accepted:
+            return
+        project_id = self.current_project_id()
+        if project_id is None:
+            QMessageBox.information(self, "Уведомление", "Сначала создайте проект")
+            return
+        self._import_draft(module_id, draft, project_id)
+
+    def _import_draft(self, module_id: str, draft, project_id: int) -> None:
+        from taskmanager.services.source_protocol import SourceModuleError
+        from taskmanager.ui.source_import_dialog import draft_to_dialog_kwargs
+
+        kwargs = draft_to_dialog_kwargs(draft)
+        dialog = TaskDialog(
+            self.settings,
+            self,
+            folder_validator=self._make_create_folder_validator(project_id),
+            source_linked=True,
+            initial_source_status=(
+                draft.source_status_label or draft.source_status_id or ""
+            ),
+            open_task=self.open_task_by_number,
+            **kwargs,
+        )
+        self._bind_draft_images(dialog, project_id)
+        if dialog.exec() != TaskDialog.DialogCode.Accepted:
+            return
+        try:
+            reuse_folder = self._finalize_prepared_folder(project_id, dialog)
+            self.source_host.create_task_from_draft(
+                project_id=project_id,
+                module_id=module_id,
+                draft=draft,
+                create_folder=dialog.create_folder,
+                create_notes_file=dialog.create_notes_file,
+                by_template=dialog.by_template and not reuse_folder,
+                download_files=False,
+                reuse_folder=reuse_folder,
+                comment=dialog.comment,
+                date_end=dialog.date_end,
+                hidden=dialog.hidden,
+                description_html=dialog.description,
+                priority=dialog.priority,
+                number=dialog.number,
+                links=dialog.links,
+            )
+        except Exception as exc:
+            if not isinstance(exc, (ServiceError, SourceModuleError)):
+                logger.exception("Import draft create failed")
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        self.reload_current_tab()
+
     def refresh_selected_from_source(self) -> None:
         if self.source_host is None:
             QMessageBox.information(
@@ -1697,6 +2036,9 @@ class MainWindow(QMainWindow):
         task_id = self._require_single_task_id()
         if task_id is None:
             return
+        self._edit_task(task_id)
+
+    def _edit_task(self, task_id: int) -> None:
         try:
             task = self.service.get_task(task_id)
         except ServiceError as exc:
@@ -1746,6 +2088,12 @@ class MainWindow(QMainWindow):
                 if task.has_folder
                 else None
             ),
+            history_rows=(
+                self.service.repo.list_history(task_id)
+                if task.has_source
+                else None
+            ),
+            open_task=self.open_task_by_number,
         )
         dialog.set_images_dir_provider(
             lambda: self._ensure_task_images_dir(task_id),
@@ -1778,6 +2126,27 @@ class MainWindow(QMainWindow):
             return
         logger.debug("UI: task updated id=%s number=%r", task_id, dialog.number)
         self.reload_current_tab()
+
+    def _open_task_tab(self, task_id: int) -> None:
+        """Open (or focus) the read-only detail tab for a task in dropdown mode."""
+        for i in range(1, self.tabs.count()):
+            if self.tabs.tabBar().tabData(i) == task_id:
+                self.tabs.setCurrentIndex(i)
+                return
+        try:
+            task = self.service.get_task(task_id)
+        except ServiceError as exc:
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        widget = _TaskDetailTab(
+            task,
+            self.service,
+            self.settings,
+            on_edit=self._edit_task,
+        )
+        index = self.tabs.addTab(widget, f"№{task.number}")
+        self.tabs.tabBar().setTabData(index, task_id)
+        self.tabs.setCurrentIndex(index)
 
     def archive_selected_task(self) -> None:
         task_ids = self.selected_task_ids()
@@ -2560,6 +2929,8 @@ class MainWindow(QMainWindow):
         self.reload_current_tab()
 
     def _on_tab_moved(self, _from: int, _to: int) -> None:
+        if self._dropdown_mode:
+            return
         ids: list[int] = []
         for i in range(self.tabs.count()):
             pid = self.tabs.tabBar().tabData(i)
@@ -2578,9 +2949,20 @@ class MainWindow(QMainWindow):
             return
         self.tabs.setCurrentIndex(index)
         menu = QMenu(self)
-        menu.addAction("Изменить", self.rename_current_project)
-        menu.addAction("Открыть папку", self.open_current_project_folder)
-        menu.addAction("Удалить", self.delete_current_project)
+        if self._dropdown_mode:
+            if index == 0:
+                menu.addAction("Изменить", self.rename_current_project)
+                menu.addAction("Открыть папку", self.open_current_project_folder)
+                menu.addAction("Удалить", self.delete_current_project)
+            else:
+                menu.addAction(
+                    "Закрыть вкладку",
+                    lambda idx=index: self._on_task_tab_close_requested(idx),
+                )
+        else:
+            menu.addAction("Изменить", self.rename_current_project)
+            menu.addAction("Открыть папку", self.open_current_project_folder)
+            menu.addAction("Удалить", self.delete_current_project)
         menu.exec(tab_bar.mapToGlobal(pos))
 
     def _ensure_context_row_selected(self, table: QTableWidget, index) -> None:
@@ -2614,6 +2996,9 @@ class MainWindow(QMainWindow):
                 menu.addAction("Показать", self.unhide_selected_tasks)
             else:
                 menu.addAction("Скрыть", self.hide_selected_tasks)
+            if task_ids:
+                priority_menu = menu.addMenu("Приоритет")
+                self._build_priority_menu(priority_menu, task_ids)
             menu.addAction("Удалить", self.delete_selected_task)
             if task_id is not None:
                 menu.addAction("Событие…", self.add_reminder_for_selected)
@@ -2682,23 +3067,41 @@ class MainWindow(QMainWindow):
     def _exec_priority_value_menu(
         self, table: QTableWidget, pos, task: Task
     ) -> None:
-        task_id = task.id
-        if task_id is None:
+        task_ids = self.selected_task_ids()
+        if not task_ids:
             return
-        current = clamp_priority(task.priority)
         menu = QMenu(self)
+        self._build_priority_menu(menu, task_ids)
+        self._exec_cell_menu(menu, table, pos)
+
+    def _build_priority_menu(self, menu: QMenu, task_ids: list[int]) -> None:
+        """Colored priority rows; a check mark when every selected task matches."""
+        priorities = self._priorities_for_ids(task_ids)
+        ids = list(priorities)
         for value in range(PRIORITY_MIN, PRIORITY_MAX + 1):
+            all_match = bool(ids) and all(
+                priorities[tid] == value for tid in ids
+            )
             action = QWidgetAction(menu)
-            row = _PriorityValueRow(value, checked=value == current)
+            row = _PriorityValueRow(value, checked=all_match)
             action.setDefaultWidget(row)
             row.bind_action(action)
             action.triggered.connect(
-                lambda checked=False, v=value, tid=task_id, cur=current, m=menu: (
-                    self._commit_menu_priority(m, tid, v, cur)
+                lambda checked=False, v=value, tids=ids, m=menu: (
+                    self._commit_priority_menu(m, tids, v)
                 )
             )
             menu.addAction(action)
-        self._exec_cell_menu(menu, table, pos)
+
+    def _priorities_for_ids(self, task_ids: list[int]) -> dict[int, int]:
+        result: dict[int, int] = {}
+        for task_id in task_ids:
+            try:
+                task = self.service.get_task(task_id)
+            except ServiceError:
+                continue
+            result[task_id] = clamp_priority(task.priority)
+        return result
 
     def _exec_workflow_value_menu(
         self, table: QTableWidget, pos, task: Task
@@ -2719,11 +3122,11 @@ class MainWindow(QMainWindow):
             )
         self._exec_cell_menu(menu, table, pos)
 
-    def _commit_menu_priority(
-        self, menu: QMenu, task_id: int, priority: int, current: int
+    def _commit_priority_menu(
+        self, menu: QMenu, task_ids: list[int], priority: int
     ) -> None:
         menu.close()
-        self._write_clicked_priority(task_id, priority, current)
+        self._write_clicked_priorities(task_ids, priority)
 
     def _commit_menu_workflow(
         self,
@@ -2735,18 +3138,26 @@ class MainWindow(QMainWindow):
         menu.close()
         self._write_clicked_workflow(task_id, status, current)
 
-    def _write_clicked_priority(self, task_id: int, priority: int, current: int) -> None:
+    def _write_clicked_priorities(self, task_ids: list[int], priority: int) -> None:
         chosen = clamp_priority(priority)
-        if chosen == clamp_priority(current):
-            return
-        try:
-            self.service.update_task(task_id, UpdateTaskRequest(priority=chosen))
-        except ServiceError as exc:
-            logger.debug("Priority menu update failed id=%s: %s", task_id, exc)
-            QMessageBox.warning(self, "Ошибка", str(exc))
-            return
-        logger.debug("UI: priority from menu id=%s value=%s", task_id, chosen)
-        self.reload_current_tab()
+        changed = 0
+        for task_id in task_ids:
+            try:
+                task = self.service.get_task(task_id)
+            except ServiceError:
+                continue
+            if clamp_priority(task.priority) == chosen:
+                continue
+            try:
+                self.service.update_task(task_id, UpdateTaskRequest(priority=chosen))
+            except ServiceError as exc:
+                logger.debug("Priority menu update failed id=%s: %s", task_id, exc)
+                QMessageBox.warning(self, "Ошибка", str(exc))
+                return
+            changed += 1
+            logger.debug("UI: priority from menu id=%s value=%s", task_id, chosen)
+        if changed:
+            self.reload_current_tab()
 
     def _write_clicked_workflow(
         self,
@@ -2838,6 +3249,23 @@ class MainWindow(QMainWindow):
                 self.archive_cb.setChecked(False)
             if self._show_hidden:
                 self.hidden_cb.setChecked(False)
+        if self._dropdown_mode:
+            idx = self.project_combo.findData(task.project_id)
+            if idx >= 0:
+                self.project_combo.blockSignals(True)
+                self.project_combo.setCurrentIndex(idx)
+                self.project_combo.blockSignals(False)
+            self.reload_current_tab()
+            table = self.current_table()
+            if table is not None:
+                for row in range(table.rowCount()):
+                    item = table.item(row, COL_NUMBER)
+                    if item is not None and int(item.data(TASK_ID_ROLE) or 0) == task_id:
+                        table.selectRow(row)
+                        break
+            if not task.is_archived:
+                self._open_task_tab(task_id)
+            return
         for i in range(self.tabs.count()):
             if self.tabs.tabBar().tabData(i) == task.project_id:
                 self.tabs.setCurrentIndex(i)
@@ -3044,3 +3472,129 @@ class MainWindow(QMainWindow):
             except ServiceError as exc:
                 QMessageBox.warning(self, "Ошибка", str(exc))
         self.reload_current_tab()
+
+
+class _SourceItemPreviewDialog(QDialog):
+    """Read-only description preview of a Source item with a «Добавить» button."""
+
+    def __init__(self, draft, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Заявка из источника: {draft.number}")
+        self.setMinimumSize(560, 400)
+        layout = QVBoxLayout(self)
+        meta = QLabel(f"№{draft.number}")
+        meta.setStyleSheet("font-size: 15px; font-weight: 600;")
+        layout.addWidget(meta)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setOpenLinks(True)
+        browser.setHtml(preview_html(draft.description or ""))
+        layout.addWidget(browser, 1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok is not None:
+            ok.setText("Добавить")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class _TaskDetailTab(QWidget):
+    """Read-only task detail page shown as a tab in dropdown project mode."""
+
+    def __init__(
+        self,
+        task: Task,
+        service: TaskService,
+        settings: Settings,
+        on_edit: Callable[[int], None],
+    ) -> None:
+        super().__init__()
+        self._task = task
+        self._service = service
+        self._settings = settings
+        self._on_edit = on_edit
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+
+        header = QHBoxLayout()
+        title = QLabel(f"№{task.number}")
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        header.addWidget(title)
+        meta_parts: list[str] = []
+        status = task.display_status.strip()
+        if status:
+            meta_parts.append(status)
+        if task.date_end:
+            meta_parts.append(f"Срок: {task.date_end.strftime('%d.%m.%Y')}")
+        if task.priority != PRIORITY_DEFAULT:
+            meta_parts.append(f"Приоритет: {task.priority}")
+        if meta_parts:
+            meta = QLabel("  ·  ".join(meta_parts))
+            meta.setStyleSheet("color: #64748b;")
+            header.addWidget(meta)
+        header.addStretch()
+        edit_btn = QPushButton("Изменить")
+        if task.id is not None:
+            edit_btn.clicked.connect(lambda: self._on_edit(task.id))
+        header.addWidget(edit_btn)
+        outer.addLayout(header)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+
+        images_dir: Path | None = None
+        if task.id is not None and task.has_folder:
+            try:
+                images_dir = source_files_dir(
+                    self._service.task_folder_path(task.id)
+                )
+            except ServiceError:
+                images_dir = None
+
+        def add_section(label: str, text: str) -> None:
+            if not text.strip():
+                return
+            caption = QLabel(label)
+            caption.setStyleSheet("font-weight: 600; margin-top: 8px;")
+            body_layout.addWidget(caption)
+            browser = QTextBrowser()
+            browser.setOpenExternalLinks(True)
+            browser.setOpenLinks(True)
+            browser.setHtml(preview_html(text, images_dir=images_dir))
+            browser.setMinimumHeight(80)
+            body_layout.addWidget(browser)
+
+        add_section("Описание", task.description)
+        add_section("Комментарий", task.comment)
+
+        if task.links:
+            caption = QLabel("Ссылки")
+            caption.setStyleSheet("font-weight: 600; margin-top: 8px;")
+            body_layout.addWidget(caption)
+            for link in task.links:
+                row = QHBoxLayout()
+                name = QLabel(html.escape(link.name))
+                name.setStyleSheet("color: #64748b;")
+                row.addWidget(name)
+                target = QLabel(
+                    f'<a href="{html.escape(link.target, quote=True)}">'
+                    f"{html.escape(link.target)}</a>"
+                )
+                target.setOpenExternalLinks(True)
+                target.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextBrowserInteraction
+                )
+                row.addWidget(target, 1)
+                body_layout.addLayout(row)
+
+        body_layout.addStretch()
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)

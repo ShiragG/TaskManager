@@ -66,6 +66,16 @@ CREATE TABLE IF NOT EXISTS links (
     UNIQUE(task_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS task_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    date_v_p TEXT NOT NULL DEFAULT '',
+    user_name TEXT NOT NULL DEFAULT '',
+    status_label TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS source_credentials (
     module_id TEXT PRIMARY KEY,
     login TEXT NOT NULL,
@@ -101,6 +111,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_directory ON tasks(directory_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_task ON links(task_id);
 CREATE INDEX IF NOT EXISTS idx_reminders_task ON reminders(task_id);
+CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id);
 -- Unique source link index: see SOURCE_LINK_UNIQUE_INDEX (applied in _migrate).
 """
 
@@ -919,6 +930,52 @@ class SqliteRepository:
     def search_tasks(self, query: str, *, status: TaskStatus | None = TaskStatus.ACTIVE) -> list[Task]:
         return self.list_tasks(project_id=None, status=status, query=query)
 
+    # --- history (source «История» snapshot) ---
+
+    def replace_history(self, task_id: int, entries: list[dict[str, str]]) -> None:
+        """Replace a task's source history snapshot (newest-first order)."""
+        self._conn.execute("DELETE FROM task_history WHERE task_id = ?", (task_id,))
+        for position, entry in enumerate(entries):
+            self._conn.execute(
+                """
+                INSERT INTO task_history (
+                    task_id, position, date_v_p, user_name, status_label, comment
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    position,
+                    str(entry.get("date") or ""),
+                    str(entry.get("user_name") or ""),
+                    str(entry.get("status_label") or ""),
+                    str(entry.get("comment") or ""),
+                ),
+            )
+        self._conn.commit()
+
+    def list_history(self, task_id: int) -> list[dict[str, str]]:
+        rows = self._conn.execute(
+            """
+            SELECT date_v_p, user_name, status_label, comment
+            FROM task_history WHERE task_id = ?
+            ORDER BY position
+            """,
+            (task_id,),
+        ).fetchall()
+        return [
+            {
+                "date": str(r["date_v_p"]),
+                "user_name": str(r["user_name"]),
+                "status_label": str(r["status_label"]),
+                "comment": str(r["comment"]),
+            }
+            for r in rows
+        ]
+
+    def delete_history_for_task(self, task_id: int) -> None:
+        self._conn.execute("DELETE FROM task_history WHERE task_id = ?", (task_id,))
+        self._conn.commit()
+
     # --- links ---
 
     def list_links(self, task_id: int) -> list[Link]:
@@ -1277,6 +1334,14 @@ class SqliteRepository:
 
     def clear_task_source_links(self, module_id: str) -> int:
         """Clear provenance fields on Tasks linked to module_id; return affected count."""
+        task_ids = [
+            int(r["id"])
+            for r in self._conn.execute(
+                "SELECT id FROM tasks WHERE source_module_id = ?", (module_id,)
+            ).fetchall()
+        ]
+        for task_id in task_ids:
+            self.delete_history_for_task(task_id)
         cur = self._conn.execute(
             """
             UPDATE tasks SET

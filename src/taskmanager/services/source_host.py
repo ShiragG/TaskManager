@@ -60,6 +60,22 @@ class ModuleCatalogCache:
     error: str | None = None
 
 
+def _history_to_dicts(draft) -> list[dict[str, str]]:
+    """Normalize a module's history snapshot into repo-friendly dicts."""
+    entries = getattr(draft, "history", None) or []
+    result: list[dict[str, str]] = []
+    for entry in entries:
+        result.append(
+            {
+                "date": str(getattr(entry, "date", "") or ""),
+                "user_name": str(getattr(entry, "user_name", "") or ""),
+                "status_label": str(getattr(entry, "status_label", "") or ""),
+                "comment": str(getattr(entry, "comment", "") or ""),
+            }
+        )
+    return result
+
+
 def _row_to_config(row: dict, *, login: str = "") -> SourceModuleConfig:
     return SourceModuleConfig(
         module_id=str(row.get("module_id") or ""),
@@ -708,6 +724,9 @@ class SourceHost:
             )
         )
         task_id = task.id  # type: ignore[assignment]
+        history = _history_to_dicts(draft)
+        if history:
+            self.repo.replace_history(task_id, history)
         new_desc = apply_markdown_images_for_task(self.task_service, task_id, desc)
         new_comment = apply_markdown_images_for_task(
             self.task_service, task_id, comment
@@ -767,6 +786,9 @@ class SourceHost:
             refreshed = self.task_service.get_task(task_id)
             refreshed.source_label = draft.source_label
             self.repo.update_task(refreshed)
+        history = _history_to_dicts(draft)
+        if history:
+            self.repo.replace_history(task_id, history)
         return self.task_service.get_task(task_id)
 
     def download_task_files(self, task_id: int, *, create_folder_if_missing: bool = True) -> list[str]:

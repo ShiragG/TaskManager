@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import logging
 import re
 from collections.abc import Callable
@@ -58,6 +59,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
     QTextEdit,
     QToolBar,
     QToolButton,
@@ -913,6 +916,8 @@ class TaskDialog(QDialog):
         reminder_service=None,
         on_reminders_changed: Callable[[], None] | None = None,
         source_files_dir: Path | None = None,
+        history_rows: list[dict[str, str]] | None = None,
+        open_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -920,6 +925,7 @@ class TaskDialog(QDialog):
         self._settings = settings
         self._task = task
         self._folder_validator = folder_validator
+        self._open_task = open_task
         self._source_linked = bool(
             source_linked or (task is not None and task.has_source)
         )
@@ -929,6 +935,9 @@ class TaskDialog(QDialog):
         self.prepared_image_number: str | None = None
 
         layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        main_page = QWidget()
+        main_layout = QVBoxLayout(main_page)
         form = QFormLayout()
 
         number_value = task.number if task else initial_number
@@ -942,6 +951,7 @@ class TaskDialog(QDialog):
             source_files_dir=source_files_dir,
             show_source_files_button=True,
             image_preview_width=settings.image_preview_width,
+            open_task=self._open_task,
         )
         form.addRow("Описание", self.description_row)
 
@@ -949,6 +959,7 @@ class TaskDialog(QDialog):
             title="Комментарий",
             markdown=task.comment if task else "",
             image_preview_width=settings.image_preview_width,
+            open_task=self._open_task,
         )
         form.addRow("Комментарий", self.comment_row)
 
@@ -1067,9 +1078,9 @@ class TaskDialog(QDialog):
             hint.setStyleSheet("color: #64748b;")
             form.addRow(hint)
 
-        layout.addLayout(form)
+        main_layout.addLayout(form)
 
-        layout.addWidget(QLabel("Ссылки"))
+        main_layout.addWidget(QLabel("Ссылки"))
         self.links_table = QTableWidget(0, 2)
         self.links_table.setHorizontalHeaderLabels(["Имя", "URL / путь"])
         self.links_table.horizontalHeader().setStretchLastSection(True)
@@ -1080,7 +1091,7 @@ class TaskDialog(QDialog):
         elif initial_links:
             for name, target in initial_links:
                 self._add_link_row(name, target)
-        layout.addWidget(self.links_table)
+        main_layout.addWidget(self.links_table)
 
         link_btns = QHBoxLayout()
         add_link = QPushButton("Добавить ссылку")
@@ -1092,7 +1103,7 @@ class TaskDialog(QDialog):
         link_btns.addWidget(add_link)
         link_btns.addWidget(remove_link)
         link_btns.addStretch()
-        layout.addLayout(link_btns)
+        main_layout.addLayout(link_btns)
 
         self.reminders_list = QListWidget()
         self.add_reminder_btn = QPushButton("Добавить событие")
@@ -1100,13 +1111,13 @@ class TaskDialog(QDialog):
         self.delete_reminder_btn = QPushButton("Удалить событие")
         self.delete_reminder_btn.setObjectName("secondaryButton")
         if reminder_rows is not None:
-            layout.addWidget(QLabel("События"))
+            main_layout.addWidget(QLabel("События"))
             self.reminders_list.setMinimumHeight(80)
             for rid, label in reminder_rows:
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, rid)
                 self.reminders_list.addItem(item)
-            layout.addWidget(self.reminders_list)
+            main_layout.addWidget(self.reminders_list)
             rem_btns = QHBoxLayout()
             self.add_reminder_btn.clicked.connect(self._add_reminder)
             self.delete_reminder_btn.clicked.connect(self._delete_selected_reminder)
@@ -1114,11 +1125,16 @@ class TaskDialog(QDialog):
             rem_btns.addWidget(self.add_reminder_btn)
             rem_btns.addWidget(self.delete_reminder_btn)
             rem_btns.addStretch()
-            layout.addLayout(rem_btns)
+            main_layout.addLayout(rem_btns)
         else:
             self.reminders_list.hide()
             self.add_reminder_btn.hide()
             self.delete_reminder_btn.hide()
+
+        self.tabs.addTab(main_page, "Основное")
+        if self._source_linked:
+            self.tabs.addTab(self._build_history_page(history_rows), "История")
+        layout.addWidget(self.tabs, stretch=1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -1126,6 +1142,40 @@ class TaskDialog(QDialog):
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _build_history_page(self, history_rows: list[dict[str, str]] | None) -> QWidget:
+        """Read-only «История» tab (newest first) for source-linked tasks."""
+        from taskmanager.domain.markdown_body import render_markdown
+
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        rows = history_rows or []
+        if not rows:
+            hint = QLabel("История пуста. Обновите заявку из источника.")
+            hint.setStyleSheet("color: #64748b;")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+            layout.addStretch()
+            return page
+
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setOpenLinks(True)
+        parts: list[str] = []
+        for entry in rows:
+            date_text = html.escape(str(entry.get("date") or ""))
+            user = html.escape(str(entry.get("user_name") or ""))
+            status = html.escape(str(entry.get("status_label") or ""))
+            comment = str(entry.get("comment") or "")
+            header = f"{date_text} — {user} — {status}"
+            block = f"<p><b>{header}</b></p>"
+            if comment:
+                block += render_markdown(comment)
+            block += "<hr>"
+            parts.append(block)
+        browser.setHtml("".join(parts))
+        layout.addWidget(browser)
+        return page
 
     def _on_template_toggled(self, checked: bool) -> None:
         if checked:

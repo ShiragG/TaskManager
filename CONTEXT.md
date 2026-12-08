@@ -28,6 +28,10 @@ _Avoid_: skeleton, scaffold, boilerplate
 A named URL or filesystem path attached to a task and stored in SQLite.
 _Avoid_: shortcut, bookmark, reference
 
+**Связанная заявка**:
+Заявка, на которую ссылается текст Описания или Комментария по номеру. Выделив текст и выбрав «Открыть заявку» (Ctrl+O), TaskManager ищет номер сначала локально (в текущем проекте, затем во всех проектах), а если не находит — по включённым модулям через `get_item`; найденное в источнике показывается превью Описания с кнопкой «Добавить» (предзаполненный диалог импорта, без скачивания файлов).
+_Avoid_: Link (именованная ссылка), упоминание, кросс-ссылка
+
 **Work directory**:
 The root filesystem path under which project folders, templates, and the archive live when used.
 _Avoid_: workspace root, project root, home
@@ -131,6 +135,10 @@ _Avoid_: sync, clone
 **Refresh from source**:
 A manual overwrite of the mapped Task fields from the Source item. Comment is never overwritten. Priority is overwritten from Source priority unless the operator chose to keep Priority on the Task. Source files are downloaded when the «Скачать файлы источника» checkbox is enabled in the confirmation dialog (enabled by default).
 _Avoid_: sync, pull all
+
+**История**:
+Последовательность событий элемента источника (дата, имя пользователя, статус, комментарий) из отдельного endpoint модуля (`GET /api/workcheck/{npp}/` для razr), снимаемая в таблицу `task_history` при Импорте и «Обновить из источника», новые сверху. Показывается read-only на вкладке «История» в диалоге заявки только у заявок с источником; не живёт в тексте заявки и не подгружается в фоне.
+_Avoid_: журнал, лог, изменения, аудит, комментарий
 
 **Заметки версии**:
 Текст для пользователя о том, что появилось или исправлено в версии.

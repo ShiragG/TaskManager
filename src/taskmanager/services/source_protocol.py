@@ -24,6 +24,16 @@ class SourceFileMeta:
 
 
 @dataclass(frozen=True)
+class SourceHistoryEntry:
+    """One «История» row: a work-check event from the source (newest first)."""
+
+    date: str = ""
+    user_name: str = ""
+    status_label: str = ""
+    comment: str = ""
+
+
+@dataclass(frozen=True)
 class SourceDraft:
     """Mapped snapshot for Import / Refresh (Comment is never included)."""
 
@@ -33,6 +43,7 @@ class SourceDraft:
     priority: int
     links: list[tuple[str, str]] = field(default_factory=list)
     files: list[SourceFileMeta] = field(default_factory=list)
+    history: list[SourceHistoryEntry] = field(default_factory=list)
     source_label: str = ""
     source_status_id: str = ""
     source_status_label: str = ""

@@ -42,6 +42,13 @@ CALENDAR_VIEW_COMPACT = "compact"
 CALENDAR_VIEW_WEEK = "week"
 CALENDAR_VIEWS = frozenset({CALENDAR_VIEW_COMPACT, CALENDAR_VIEW_WEEK})
 
+PROJECT_DISPLAY_TABS = "tabs"
+PROJECT_DISPLAY_DROPDOWN = "dropdown"
+PROJECT_DISPLAY_MODES = frozenset({PROJECT_DISPLAY_TABS, PROJECT_DISPLAY_DROPDOWN})
+
+DEFAULT_NON_MODAL_EDITOR_LIMIT = 10
+NON_MODAL_EDITOR_LIMIT_MAX = 50
+
 IMAGE_PREVIEW_SMALL = 240
 IMAGE_PREVIEW_MEDIUM = 480
 IMAGE_PREVIEW_ORIGINAL = 0
@@ -65,6 +72,20 @@ def parse_calendar_view(value: Any) -> str:
     if value in CALENDAR_VIEWS:
         return str(value)
     return CALENDAR_VIEW_COMPACT
+
+
+def parse_project_display_mode(value: Any) -> str:
+    if value in PROJECT_DISPLAY_MODES:
+        return str(value)
+    return PROJECT_DISPLAY_TABS
+
+
+def parse_non_modal_editor_limit(value: Any) -> int:
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_NON_MODAL_EDITOR_LIMIT
+    return max(1, min(limit, NON_MODAL_EDITOR_LIMIT_MAX))
 
 
 def parse_image_preview_width(value: Any) -> int:
@@ -316,6 +337,8 @@ class Settings:
         default_factory=dict
     )
     hotkeys: dict[str, str] = field(default_factory=default_hotkeys_copy)
+    project_display_mode: str = PROJECT_DISPLAY_TABS
+    non_modal_editor_limit: int = DEFAULT_NON_MODAL_EDITOR_LIMIT
 
     def __post_init__(self) -> None:
         self.highlight_workflow_statuses = self.highlight_workflow_statuses is True
@@ -397,6 +420,12 @@ class Settings:
         )
         merged["source_status_highlights"] = parse_source_status_highlights(
             merged.get("source_status_highlights")
+        )
+        merged["project_display_mode"] = parse_project_display_mode(
+            merged.get("project_display_mode")
+        )
+        merged["non_modal_editor_limit"] = parse_non_modal_editor_limit(
+            merged.get("non_modal_editor_limit")
         )
         return cls(**merged)
 

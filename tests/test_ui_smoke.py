@@ -566,10 +566,13 @@ def test_context_menu_preserves_multi_selection(app_env, qtbot):
 
 
 def test_context_menu_source_section_for_multi_selection(app_env, qtbot, monkeypatch):
+    from PySide6.QtCore import QObject
+
     from taskmanager.ui import main_window as mw_mod
 
-    class FakeMenu:
+    class FakeMenu(QObject):
         def __init__(self, *a, **k):
+            super().__init__()
             self.labels: list[str] = []
 
         def addAction(self, *a, **k):
@@ -720,7 +723,7 @@ def _select_rows(table, rows: list[int]) -> None:
         )
 
 
-def test_priority_context_menu_updates_only_clicked_task(app_env, qtbot):
+def test_priority_context_menu_updates_all_selected(app_env, qtbot):
     from datetime import date
 
     from PySide6.QtCore import QPoint, Qt
@@ -797,8 +800,7 @@ def test_priority_context_menu_updates_only_clicked_task(app_env, qtbot):
         rows = _priority_menu_rows(menu)
         assert [value for value, _mark, _action, _widget in rows] == list(range(11))
         marks = [mark for _value, mark, _action, _widget in rows]
-        assert marks.count("✓") == 1
-        assert marks[7] == "✓"
+        assert marks.count("✓") == 0
         for value, _mark, _action, widget in rows:
             background = priority_color_hex(value)
             foreground = contrast_foreground(background)
@@ -827,9 +829,13 @@ def test_priority_context_menu_updates_only_clicked_task(app_env, qtbot):
     finally:
         service.update_task = original
 
-    assert len(selected_during) == 1
+    assert len(selected_during) == 2
     assert set(selected_during[0]) == {kept.id, clicked.id}
-    assert calls == [(clicked.id, UpdateTaskRequest(priority=0))]
+    assert set(selected_during[1]) == {kept.id, clicked.id}
+    assert calls == [
+        (kept.id, UpdateTaskRequest(priority=0)),
+        (clicked.id, UpdateTaskRequest(priority=0)),
+    ]
     fresh = service.get_task(clicked.id)
     assert fresh.priority == 0
     assert fresh.number == "2"
@@ -842,14 +848,14 @@ def test_priority_context_menu_updates_only_clicked_task(app_env, qtbot):
     assert fresh.hidden is False
     assert fresh.is_archived is False
     untouched = service.get_task(kept.id)
-    assert untouched.priority == 10
+    assert untouched.priority == 0
     assert untouched.description == "описание 1"
     assert untouched.comment == "комментарий 1"
     assert window.selected_task_ids() == []
     table = window.current_table()
     assert table is not None
     assert table.item(_row_for_number(table, "2"), COL_PRIORITY).text() == "0"
-    assert table.item(_row_for_number(table, "1"), COL_PRIORITY).text() == "10"
+    assert table.item(_row_for_number(table, "1"), COL_PRIORITY).text() == "0"
 
 
 def test_workflow_context_menu_updates_only_clicked_task(app_env, qtbot):
@@ -2135,3 +2141,122 @@ def test_workflow_status_colors_dialog_reset_pick_and_save(app_env, qtbot, monke
     assert loaded.workflow_status_colors["done"] == "#00ff00"
     assert "new" not in loaded.workflow_status_colors
     assert window.settings.highlight_workflow_statuses is True
+
+
+def test_first_number_token_parses():
+    from taskmanager.ui.main_window import _first_number_token
+
+    assert _first_number_token("№123") == "123"
+    assert _first_number_token("#456") == "456"
+    assert _first_number_token("  789 ") == "789"
+    assert _first_number_token("«42»") == "42"
+    assert _first_number_token("") == ""
+    assert _first_number_token("   ") == ""
+
+
+def test_open_task_by_number_reveals_single_match(app_env, monkeypatch):
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="123")
+    )
+    revealed: list[int] = []
+    monkeypatch.setattr(window, "reveal_task", lambda tid: revealed.append(tid))
+    window.open_task_by_number("№123")
+    assert revealed == [task.id]
+
+
+def test_open_task_by_number_picks_among_matches(app_env, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    window, service = app_env
+    first = service.create_project("A")
+    second = service.create_project("B")
+    service.create_task(CreateTaskRequest(project_id=first.id, number="42"))
+    other = service.create_task(CreateTaskRequest(project_id=second.id, number="42"))
+    revealed: list[int] = []
+    monkeypatch.setattr(window, "reveal_task", lambda tid: revealed.append(tid))
+    monkeypatch.setattr(
+        QInputDialog, "getItem", lambda *a, **k: ("B — №42", True)
+    )
+    window.open_task_by_number("42")
+    assert revealed == [other.id]
+
+
+def test_open_task_by_number_module_preview(app_env, monkeypatch):
+    from types import SimpleNamespace
+
+    from taskmanager.services.source_protocol import SourceDraft
+
+    window, service = app_env
+    service.create_project("P")
+
+    class _Loaded:
+        config = SimpleNamespace(module_id="razr")
+
+    class _Host:
+        def enabled_modules(self):
+            return [_Loaded()]
+
+        def get_item(self, module_id, external_id):
+            return SourceDraft(
+                external_id="777", number="777", description="**текст**", priority=5
+            )
+
+    window.source_host = _Host()
+    previewed: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        window,
+        "_preview_source_item",
+        lambda mid, draft: previewed.append((mid, draft.number)),
+    )
+    window.open_task_by_number("777")
+    assert previewed == [("razr", "777")]
+
+
+def test_open_task_by_number_not_found_message(app_env, monkeypatch):
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QMessageBox
+
+    from taskmanager.services.source_protocol import SourceModuleError
+
+    window, service = app_env
+    project = service.create_project("P")
+    service.create_task(CreateTaskRequest(project_id=project.id, number="1"))
+
+    class _Loaded:
+        config = SimpleNamespace(module_id="razr")
+
+    class _Host:
+        def enabled_modules(self):
+            return [_Loaded()]
+
+        def get_item(self, module_id, external_id):
+            raise SourceModuleError("не найдено")
+
+    window.source_host = _Host()
+    msgs: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *a, **k: msgs.append(a[2])
+    )
+    window.open_task_by_number("999")
+    assert msgs and "не найдена" in msgs[0]
+
+
+def test_source_item_preview_dialog_add_button(qtbot):
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QDialogButtonBox
+
+    from taskmanager.ui.main_window import _SourceItemPreviewDialog
+
+    draft = SimpleNamespace(number="42", description="**описание** заявки")
+    dialog = _SourceItemPreviewDialog(draft)
+    qtbot.addWidget(dialog)
+    assert dialog.windowTitle() == "Заявка из источника: 42"
+    box = dialog.findChild(QDialogButtonBox)
+    assert box is not None
+    ok = box.button(QDialogButtonBox.StandardButton.Ok)
+    assert ok is not None
+    assert ok.text() == "Добавить"

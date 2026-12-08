@@ -38,9 +38,11 @@ from taskmanager.services.hotkeys import (
 )
 from taskmanager.services.settings_service import (
     DEFAULT_IMAGE_PREVIEW_WIDTH,
+    DEFAULT_NON_MODAL_EDITOR_LIMIT,
     IMAGE_PREVIEW_MEDIUM,
     IMAGE_PREVIEW_ORIGINAL,
     IMAGE_PREVIEW_SMALL,
+    NON_MODAL_EDITOR_LIMIT_MAX,
     SNOOZE_LABELS,
     SNOOZE_MINUTES,
     THEME_DARK,
@@ -48,6 +50,8 @@ from taskmanager.services.settings_service import (
     THEME_SYSTEM,
     Settings,
     SettingsStore,
+    PROJECT_DISPLAY_DROPDOWN,
+    PROJECT_DISPLAY_TABS,
     parse_image_preview_width,
     parse_snooze_minutes,
 )
@@ -284,6 +288,28 @@ class SettingsDialog(QDialog):
         self.show_priority_colors_cb.setChecked(settings.show_priority_colors)
         form.addRow(self.show_priority_colors_cb)
 
+        self.project_display_combo = QComboBox()
+        self.project_display_combo.addItem("Вкладками", PROJECT_DISPLAY_TABS)
+        self.project_display_combo.addItem(
+            "Выпадающим списком", PROJECT_DISPLAY_DROPDOWN
+        )
+        display_idx = self.project_display_combo.findData(
+            settings.project_display_mode
+        )
+        self.project_display_combo.setCurrentIndex(display_idx if display_idx >= 0 else 0)
+        form.addRow("Отображение проектов", self.project_display_combo)
+
+        self.non_modal_editor_limit_spin = QSpinBox()
+        self.non_modal_editor_limit_spin.setRange(1, NON_MODAL_EDITOR_LIMIT_MAX)
+        self.non_modal_editor_limit_spin.setValue(settings.non_modal_editor_limit)
+        self.non_modal_editor_limit_spin.setSuffix(" окн.")
+        self.non_modal_editor_limit_spin.setToolTip(
+            "Сколько окон редактирования текста можно держать открытыми одновременно"
+        )
+        form.addRow(
+            "Одновременно окон редактора", self.non_modal_editor_limit_spin
+        )
+
         self.highlight_workflow_cb = QCheckBox("Подсвечивать статусы работы")
         self.highlight_workflow_cb.setChecked(settings.highlight_workflow_statuses)
         self.workflow_status_colors_btn = QPushButton("Цвета статусов работы…")
@@ -515,6 +541,8 @@ class SettingsDialog(QDialog):
         self._settings.create_notes_file = self.create_notes_cb.isChecked()
         self._settings.autonumber_on_create = self.autonumber_cb.isChecked()
         self._settings.show_priority_colors = self.show_priority_colors_cb.isChecked()
+        self._settings.project_display_mode = self.project_display_combo.currentData()
+        self._settings.non_modal_editor_limit = self.non_modal_editor_limit_spin.value()
         self._settings.highlight_workflow_statuses = (
             self.highlight_workflow_cb.isChecked()
         )
