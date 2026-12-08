@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import html
 import logging
 import re
 from collections.abc import Callable
@@ -1145,12 +1144,13 @@ class TaskDialog(QDialog):
 
     def _build_history_page(self, history_rows: list[dict[str, str]] | None) -> QWidget:
         """Read-only «История» tab (newest first) for source-linked tasks."""
-        from taskmanager.domain.markdown_body import render_markdown
+        from taskmanager.domain.markdown_body import render_history_html
 
         page = QWidget()
         layout = QVBoxLayout(page)
         rows = history_rows or []
-        if not rows:
+        rendered = render_history_html(rows)
+        if not rendered:
             hint = QLabel("История пуста. Обновите заявку из источника.")
             hint.setStyleSheet("color: #64748b;")
             hint.setWordWrap(True)
@@ -1161,19 +1161,7 @@ class TaskDialog(QDialog):
         browser = QTextBrowser()
         browser.setOpenExternalLinks(True)
         browser.setOpenLinks(True)
-        parts: list[str] = []
-        for entry in rows:
-            date_text = html.escape(str(entry.get("date") or ""))
-            user = html.escape(str(entry.get("user_name") or ""))
-            status = html.escape(str(entry.get("status_label") or ""))
-            comment = str(entry.get("comment") or "")
-            header = f"{date_text} — {user} — {status}"
-            block = f"<p><b>{header}</b></p>"
-            if comment:
-                block += render_markdown(comment)
-            block += "<hr>"
-            parts.append(block)
-        browser.setHtml("".join(parts))
+        browser.setHtml(rendered)
         layout.addWidget(browser)
         return page
 

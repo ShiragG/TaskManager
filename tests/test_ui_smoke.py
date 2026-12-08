@@ -2308,3 +2308,223 @@ def test_open_task_tab_in_dropdown_mode_builds(app_env, qtbot):
     widget = window.tabs.widget(1)
     assert isinstance(widget, _TaskDetailTab)
     assert widget._task.id == task.id
+
+
+def _open_tab_for_number(window, service, number: str):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    project = service.list_projects()[0]
+    task = next(t for t in service.list_tasks(project.id) if t.number == number)
+    window._open_task_tab(task.id)
+    return task
+
+
+def _detail_inner_tabs(window, index: int):
+    from PySide6.QtWidgets import QTabWidget
+
+    from taskmanager.ui.main_window import _TaskDetailTab
+
+    widget = window.tabs.widget(index)
+    assert isinstance(widget, _TaskDetailTab)
+    inner = widget.findChild(QTabWidget)
+    assert inner is not None
+    return widget, inner
+
+
+def test_task_detail_tab_has_inner_tabs(app_env, qtbot):
+    from taskmanager.ui.main_window import _TaskDetailTab
+
+    window, service = app_env
+    service.create_project("P")
+    service.create_task(
+        CreateTaskRequest(
+            project_id=service.list_projects()[0].id,
+            number="7",
+            description="описание",
+            comment="комментарий",
+            create_folder=False,
+        )
+    )
+    _open_tab_for_number(window, service, "7")
+    widget, inner = _detail_inner_tabs(window, 1)
+    labels = [inner.tabText(i) for i in range(inner.count())]
+    assert labels == ["Описание", "Комментарий", "История", "События", "Ссылки", "Файлы"]
+
+
+def test_task_detail_tab_history_for_source_task(app_env, qtbot):
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="S1",
+            description="d",
+            create_folder=False,
+            source_module_id="m",
+            external_id="1",
+        )
+    )
+    service.repo.replace_history(
+        task.id,
+        [
+            {
+                "date": "01.01.2026",
+                "user_name": "Иванов",
+                "status_label": "В работе",
+                "comment": "**Сделал**",
+            }
+        ],
+    )
+    _open_tab_for_number(window, service, "S1")
+    widget, inner = _detail_inner_tabs(window, 1)
+    history_index = 2
+    assert inner.tabText(history_index) == "История"
+    browser = inner.widget(history_index)
+    from PySide6.QtWidgets import QTextBrowser
+
+    assert isinstance(browser, QTextBrowser)
+    assert "Иванов" in browser.toPlainText()
+    assert "В работе" in browser.toPlainText()
+
+
+def test_task_detail_tab_placeholders_for_plain_task(app_env, qtbot):
+    from PySide6.QtWidgets import QLabel
+
+    window, service = app_env
+    project = service.create_project("P")
+    service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="9",
+            description="d",
+            create_folder=False,
+        )
+    )
+    _open_tab_for_number(window, service, "9")
+    widget, inner = _detail_inner_tabs(window, 1)
+    history_page = inner.widget(2)
+    assert history_page.findChild(QLabel).text() == (
+        "История доступна только у заявок с источником"
+    )
+    files_page = inner.widget(5)
+    assert files_page.findChild(QLabel).text() == "Нет файлов источника"
+
+
+def test_task_detail_tab_files_button_opens_folder(app_env, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    from taskmanager.infrastructure.filesystem import source_files_dir
+    from taskmanager.ui import main_window as mw
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="F1",
+            description="d",
+            create_folder=True,
+        )
+    )
+    files_dir = source_files_dir(service.task_folder_path(task.id))
+    files_dir.mkdir(parents=True, exist_ok=True)
+    (files_dir / "file.txt").write_text("x", encoding="utf-8")
+
+    opened: list[str] = []
+    monkeypatch.setattr(mw, "open_target", lambda path: opened.append(str(path)))
+
+    _open_tab_for_number(window, service, "F1")
+    widget, inner = _detail_inner_tabs(window, 1)
+    files_page = inner.widget(5)
+    button = files_page.findChild(QPushButton)
+    assert button is not None and button.text() == "Открыть папку файлов"
+    button.click()
+    assert opened == [str(files_dir)]
+
+
+def test_open_selected_in_tabs_opens_multiple(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    a = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="1", create_folder=False)
+    )
+    b = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="2", create_folder=False)
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    table = window.current_table()
+    assert table is not None
+    _select_rows(table, [_row_for_number(table, "1"), _row_for_number(table, "2")])
+    window._open_selected_in_tabs()
+    assert window.tabs.count() == 3  # «Заявки» + 2 задачи
+    opened_ids = [
+        window.tabs.tabBar().tabData(i) for i in range(1, window.tabs.count())
+    ]
+    assert set(opened_ids) == {a.id, b.id}
+
+
+def test_close_task_tabs_variants(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    for n in ("1", "2", "3", "4"):
+        service.create_task(
+            CreateTaskRequest(project_id=project.id, number=n, create_folder=False)
+        )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    ids = [t.id for t in service.list_tasks(project.id) if t.number in {"1", "2", "3", "4"}]
+
+    # close all to the right of tab 2 (indices 3, 4 removed)
+    for tid in ids:
+        window._open_task_tab(tid)
+    window.tabs.setCurrentIndex(2)
+    window._close_task_tabs(right=True)
+    assert window.tabs.count() == 3
+
+    # close all to the left of tab 3 (indices 1, 2 removed; «Заявки» stays)
+    for tid in ids:
+        window._open_task_tab(tid)
+    window.tabs.setCurrentIndex(3)
+    window._close_task_tabs(left=True)
+    assert window.tabs.count() == 3
+
+    # close all except current (tab 2)
+    for tid in ids:
+        window._open_task_tab(tid)
+    window.tabs.setCurrentIndex(2)
+    window._close_task_tabs(keep_current=True)
+    assert window.tabs.count() == 2  # «Заявки» + текущая
+    assert window.tabs.tabBar().tabData(1) == ids[3]
+
+
+def test_refresh_task_tab_updates_snapshot(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.services.task_service import UpdateTaskRequest
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id, number="R1", description="старое", create_folder=False
+        )
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+    old_widget = window.tabs.widget(1)
+    assert old_widget._task.description == "старое"
+
+    service.update_task(task.id, UpdateTaskRequest(description="новое"))
+    window._refresh_task_tab(task.id)
+    new_widget = window.tabs.widget(1)
+    assert new_widget is not old_widget
+    assert new_widget._task.description == "новое"
+    assert window.tabs.tabBar().tabData(1) == task.id
+

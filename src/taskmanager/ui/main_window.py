@@ -36,12 +36,12 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QMenu,
     QProgressBar,
     QPushButton,
-    QScrollArea,
     QSystemTrayIcon,
     QTabBar,
     QTabWidget,
@@ -71,8 +71,16 @@ from taskmanager.domain import (
     priority_color_hex,
     truncate_plain,
 )
-from taskmanager.domain.markdown_body import preview_html, render_markdown
-from taskmanager.infrastructure.filesystem import source_files_dir
+from taskmanager.domain.markdown_body import (
+    preview_html,
+    render_history_html,
+    render_markdown,
+)
+from taskmanager.infrastructure.filesystem import (
+    existing_source_file_names,
+    source_files_dir,
+    source_files_present,
+)
 from taskmanager.infrastructure.logging_setup import setup_logging
 from taskmanager.infrastructure.platform_open import PlatformOpenError, open_target
 from taskmanager.services.excel_export import ExcelExportError, export_tasks_to_excel
@@ -777,7 +785,24 @@ class MainWindow(QMainWindow):
     def _on_task_tab_close_requested(self, index: int) -> None:
         if index <= 0:
             return
+        widget = self.tabs.widget(index)
         self.tabs.removeTab(index)
+        if widget is not None:
+            widget.deleteLater()
+
+    def _close_task_tabs(
+        self, *, keep_current: bool = False, right: bool = False, left: bool = False
+    ) -> None:
+        """Close task tabs (index 0 «Заявки» is never closed)."""
+        current = self.tabs.currentIndex()
+        for index in range(self.tabs.count() - 1, 0, -1):
+            if right and index <= current:
+                continue
+            if left and index >= current:
+                continue
+            if keep_current and index == current:
+                continue
+            self._on_task_tab_close_requested(index)
 
     def _fill_project_table(self) -> None:
         if not self._dropdown_mode or self._project_table is None:
@@ -2127,6 +2152,7 @@ class MainWindow(QMainWindow):
             return
         logger.debug("UI: task updated id=%s number=%r", task_id, dialog.number)
         self.reload_current_tab()
+        self._refresh_task_tab(task_id)
 
     def _open_task_tab(self, task_id: int) -> None:
         """Open (or focus) the read-only detail tab for a task in dropdown mode."""
@@ -2148,6 +2174,34 @@ class MainWindow(QMainWindow):
         index = self.tabs.addTab(widget, f"№{task.number}")
         self.tabs.tabBar().setTabData(index, task_id)
         self.tabs.setCurrentIndex(index)
+
+    def _open_selected_in_tabs(self) -> None:
+        """Open a tab for every selected task (dropdown mode)."""
+        for task_id in self.selected_task_ids():
+            self._open_task_tab(task_id)
+
+    def _refresh_task_tab(self, task_id: int) -> None:
+        """Rebuild a task's read-only detail tab in place after an edit."""
+        for i in range(1, self.tabs.count()):
+            if self.tabs.tabBar().tabData(i) != task_id:
+                continue
+            try:
+                task = self.service.get_task(task_id)
+            except ServiceError:
+                return
+            current = self.tabs.currentIndex() == i
+            old_widget = self.tabs.widget(i)
+            widget = _TaskDetailTab(
+                task, self.service, self.settings, on_edit=self._edit_task
+            )
+            self.tabs.removeTab(i)
+            if old_widget is not None:
+                old_widget.deleteLater()
+            self.tabs.insertTab(i, widget, f"№{task.number}")
+            self.tabs.tabBar().setTabData(i, task_id)
+            if current:
+                self.tabs.setCurrentIndex(i)
+            return
 
     def archive_selected_task(self) -> None:
         task_ids = self.selected_task_ids()
@@ -2960,6 +3014,18 @@ class MainWindow(QMainWindow):
                     "Закрыть вкладку",
                     lambda idx=index: self._on_task_tab_close_requested(idx),
                 )
+                menu.addAction(
+                    "Закрыть все, кроме текущей",
+                    lambda: self._close_task_tabs(keep_current=True),
+                )
+                menu.addAction(
+                    "Закрыть все справа",
+                    lambda: self._close_task_tabs(right=True),
+                )
+                menu.addAction(
+                    "Закрыть все слева",
+                    lambda: self._close_task_tabs(left=True),
+                )
         else:
             menu.addAction("Изменить", self.rename_current_project)
             menu.addAction("Открыть папку", self.open_current_project_folder)
@@ -2985,6 +3051,14 @@ class MainWindow(QMainWindow):
         task_ids = self.selected_task_ids()
         task_id = task_ids[0] if len(task_ids) == 1 else None
         menu = QMenu(self)
+        if self._dropdown_mode and not self._show_archive and task_ids:
+            label = (
+                "Открыть вкладку"
+                if len(task_ids) == 1
+                else f"Открыть вкладки ({len(task_ids)})"
+            )
+            menu.addAction(label, self._open_selected_in_tabs)
+            menu.addSeparator()
         if not self._show_archive:
             menu.addAction("Изменить", self.edit_selected_task)
         menu.addAction("Копировать номер", self.copy_selected_task_number)
@@ -3544,58 +3618,137 @@ class _TaskDetailTab(QWidget):
         header.addWidget(edit_btn)
         outer.addLayout(header)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        body = QWidget()
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
-
         images_dir: Path | None = None
         if task.id is not None and task.has_folder:
             try:
-                images_dir = source_files_dir(
-                    self._service.task_folder_path(task.id)
-                )
+                images_dir = self._service.task_folder_path(task.id) / IMAGES_DIR_NAME
             except ServiceError:
                 images_dir = None
 
-        def add_section(label: str, text: str) -> None:
-            if not text.strip():
-                return
-            caption = QLabel(label)
-            caption.setStyleSheet("font-weight: 600; margin-top: 8px;")
-            body_layout.addWidget(caption)
-            browser = QTextBrowser()
-            browser.setOpenExternalLinks(True)
-            browser.setOpenLinks(True)
-            browser.setHtml(preview_html(text, images_dir=images_dir))
-            browser.setMinimumHeight(80)
-            body_layout.addWidget(browser)
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        tabs.addTab(
+            self._markdown_page(task.description, images_dir, "Нет описания"),
+            "Описание",
+        )
+        tabs.addTab(
+            self._markdown_page(task.comment, images_dir, "Нет комментария"),
+            "Комментарий",
+        )
+        tabs.addTab(self._history_page(), "История")
+        tabs.addTab(self._events_page(), "События")
+        tabs.addTab(self._links_page(), "Ссылки")
+        tabs.addTab(self._files_page(), "Файлы")
+        outer.addWidget(tabs, 1)
 
-        add_section("Описание", task.description)
-        add_section("Комментарий", task.comment)
+    @staticmethod
+    def _placeholder(text: str) -> QWidget:
+        """Grey hint page used when a tab has no data to show."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        hint = QLabel(text)
+        hint.setStyleSheet("color: #64748b;")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(hint)
+        layout.addStretch()
+        return page
 
-        if task.links:
-            caption = QLabel("Ссылки")
-            caption.setStyleSheet("font-weight: 600; margin-top: 8px;")
-            body_layout.addWidget(caption)
-            for link in task.links:
-                row = QHBoxLayout()
-                name = QLabel(html.escape(link.name))
-                name.setStyleSheet("color: #64748b;")
-                row.addWidget(name)
-                target = QLabel(
-                    f'<a href="{html.escape(link.target, quote=True)}">'
-                    f"{html.escape(link.target)}</a>"
+    def _markdown_page(
+        self, text: str, images_dir: Path | None, empty_hint: str
+    ) -> QWidget:
+        if not text.strip():
+            return self._placeholder(empty_hint)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setOpenLinks(True)
+        browser.setHtml(preview_html(text, images_dir=images_dir))
+        return browser
+
+    def _history_page(self) -> QWidget:
+        task = self._task
+        if not task.has_source:
+            return self._placeholder(
+                "История доступна только у заявок с источником"
+            )
+        if task.id is None:
+            return self._placeholder("История пуста")
+        rendered = render_history_html(self._service.repo.list_history(task.id))
+        if not rendered:
+            return self._placeholder("История пуста. Обновите заявку из источника.")
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setOpenLinks(True)
+        browser.setHtml(rendered)
+        return browser
+
+    def _events_page(self) -> QWidget:
+        task = self._task
+        series_list = (
+            self._service.list_reminders(task.id) if task.id is not None else []
+        )
+        if not series_list:
+            return self._placeholder("Нет событий")
+        widget = QListWidget()
+        widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for series in series_list:
+            widget.addItem(format_reminder_series(series))
+        return widget
+
+    def _links_page(self) -> QWidget:
+        task = self._task
+        if not task.links:
+            return self._placeholder("Нет ссылок")
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        for link in task.links:
+            row = QHBoxLayout()
+            name = QLabel(html.escape(link.name))
+            name.setStyleSheet("color: #64748b;")
+            row.addWidget(name)
+            target = QLabel(
+                f'<a href="{html.escape(link.target, quote=True)}">'
+                f"{html.escape(link.target)}</a>"
+            )
+            target.setOpenExternalLinks(True)
+            target.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextBrowserInteraction
+            )
+            row.addWidget(target, 1)
+            layout.addLayout(row)
+        layout.addStretch()
+        return page
+
+    def _files_page(self) -> QWidget:
+        task = self._task
+        files_dir: Path | None = None
+        if task.id is not None and task.has_folder:
+            try:
+                files_dir = source_files_dir(
+                    self._service.task_folder_path(task.id)
                 )
-                target.setOpenExternalLinks(True)
-                target.setTextInteractionFlags(
-                    Qt.TextInteractionFlag.TextBrowserInteraction
-                )
-                row.addWidget(target, 1)
-                body_layout.addLayout(row)
+            except ServiceError:
+                files_dir = None
+        if files_dir is None or not source_files_present(files_dir):
+            return self._placeholder("Нет файлов источника")
 
-        body_layout.addStretch()
-        scroll.setWidget(body)
-        outer.addWidget(scroll, 1)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        open_btn = QPushButton("Открыть папку файлов")
+        open_btn.clicked.connect(
+            lambda _checked=False, d=files_dir: self._open_files_dir(d)
+        )
+        layout.addWidget(open_btn)
+        for name in sorted(existing_source_file_names(files_dir)):
+            layout.addWidget(QLabel(name))
+        layout.addStretch()
+        return page
+
+    def _open_files_dir(self, files_dir: Path) -> None:
+        try:
+            open_target(str(files_dir))
+        except PlatformOpenError as exc:
+            QMessageBox.warning(self, "Файлы", str(exc))

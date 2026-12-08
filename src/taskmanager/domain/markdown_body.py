@@ -7,6 +7,7 @@ uses the same conversion and drops images.
 
 from __future__ import annotations
 
+import html
 import re
 from pathlib import Path
 from urllib.parse import unquote
@@ -88,6 +89,25 @@ def preview_html(text: str, *, images_dir: Path | None = None) -> str:
     if images_dir is not None:
         html = _rewrite_image_srcs(html, images_dir)
     return html
+
+
+def render_history_html(rows: list[dict[str, str]]) -> str:
+    """Read-only «История» HTML: one header per row + rendered comment, newest first."""
+    if not rows:
+        return ""
+    parts: list[str] = []
+    for entry in rows:
+        date_text = html.escape(str(entry.get("date") or ""))
+        user = html.escape(str(entry.get("user_name") or ""))
+        status = html.escape(str(entry.get("status_label") or ""))
+        comment = str(entry.get("comment") or "")
+        header = f"{date_text} — {user} — {status}"
+        block = f"<p><b>{header}</b></p>"
+        if comment:
+            block += render_markdown(comment)
+        block += "<hr>"
+        parts.append(block)
+    return "".join(parts)
 
 
 def toggle_task(text: str, index: int) -> str:
