@@ -4,7 +4,11 @@ import pytest
 
 from taskmanager.domain import WorkflowStatus, workflow_status_label
 from taskmanager.infrastructure.sqlite_repo import SqliteRepository
-from taskmanager.services.settings_service import Settings, SettingsStore
+from taskmanager.services.settings_service import (
+    PROJECT_DISPLAY_TABS,
+    Settings,
+    SettingsStore,
+)
 from taskmanager.services.task_service import CreateTaskRequest, TaskService
 from taskmanager.ui.main_window import COL_NUMBER, COL_STATUS, MainWindow
 
@@ -18,7 +22,7 @@ def app_env(tmp_path: Path, qtbot):
     work.mkdir()
     settings_path = tmp_path / "settings.json"
     store = SettingsStore(settings_path)
-    settings = Settings(work_dir=str(work))
+    settings = Settings(work_dir=str(work), project_display_mode=PROJECT_DISPLAY_TABS)
     store.save(settings)
     repo = SqliteRepository(tmp_path / "ui.db")
     service = TaskService(repo, settings)

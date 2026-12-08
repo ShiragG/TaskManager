@@ -204,6 +204,31 @@ def test_calendar_view_roundtrip_and_defaults(tmp_path: Path):
     assert loaded2.calendar_view == "compact"
 
 
+def test_project_display_mode_defaults_to_dropdown(tmp_path: Path):
+    from taskmanager.services.settings_service import (
+        PROJECT_DISPLAY_DROPDOWN,
+        PROJECT_DISPLAY_TABS,
+    )
+
+    # A fresh settings file has no project_display_mode key -> dropdown.
+    work = tmp_path / "w"
+    work.mkdir()
+    path = tmp_path / "settings.json"
+    path.write_text(f'{{"work_dir": "{work.as_posix()}"}}', encoding="utf-8")
+    assert SettingsStore(path).load().project_display_mode == PROJECT_DISPLAY_DROPDOWN
+
+    # The dataclass default is dropdown as well.
+    assert Settings(work_dir=str(work)).project_display_mode == PROJECT_DISPLAY_DROPDOWN
+
+    # An explicitly saved legacy mode is preserved.
+    path2 = tmp_path / "settings2.json"
+    path2.write_text(
+        f'{{"work_dir": "{work.as_posix()}", "project_display_mode": "{PROJECT_DISPLAY_TABS}"}}',
+        encoding="utf-8",
+    )
+    assert SettingsStore(path2).load().project_display_mode == PROJECT_DISPLAY_TABS
+
+
 def test_calendar_layout_roundtrip_and_defaults(tmp_path: Path):
     path = tmp_path / "settings.json"
     store = SettingsStore(path)

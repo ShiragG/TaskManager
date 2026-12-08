@@ -77,7 +77,7 @@ def parse_calendar_view(value: Any) -> str:
 def parse_project_display_mode(value: Any) -> str:
     if value in PROJECT_DISPLAY_MODES:
         return str(value)
-    return PROJECT_DISPLAY_TABS
+    return PROJECT_DISPLAY_DROPDOWN
 
 
 def parse_non_modal_editor_limit(value: Any) -> int:
@@ -337,7 +337,7 @@ class Settings:
         default_factory=dict
     )
     hotkeys: dict[str, str] = field(default_factory=default_hotkeys_copy)
-    project_display_mode: str = PROJECT_DISPLAY_TABS
+    project_display_mode: str = PROJECT_DISPLAY_DROPDOWN
     non_modal_editor_limit: int = DEFAULT_NON_MODAL_EDITOR_LIMIT
 
     def __post_init__(self) -> None:

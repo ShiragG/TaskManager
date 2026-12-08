@@ -2985,6 +2985,8 @@ class MainWindow(QMainWindow):
         self.reload_current_tab()
 
     def _on_tab_changed(self, _index: int) -> None:
+        if self._dropdown_mode:
+            return
         self.reload_current_tab()
 
     def _on_tab_moved(self, _from: int, _to: int) -> None:
