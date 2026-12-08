@@ -733,14 +733,13 @@ class MarkdownTextEdit(QTextEdit):
         return False
 
 
-class MarkdownEditDialog(QDialog):
-    """Editable Text and Markdown views of one document."""
+class MarkdownEditor(QWidget):
+    """Editable Text and Markdown views of one document (embeddable body)."""
 
     def __init__(
         self,
         parent=None,
         *,
-        title: str = "Текст",
         markdown: str = "",
         ensure_images_dir: Callable[[], Path] | None = None,
         images_dir: Path | None = None,
@@ -748,22 +747,14 @@ class MarkdownEditDialog(QDialog):
         show_source_files_button: bool = False,
         image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
         allow_images: bool = True,
-        on_save: Callable[[str], bool] | None = None,
         open_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setMinimumSize(1100, 520)
-        self.setStyleSheet("")
         self._allow_images = allow_images
         self._ensure_images_dir = ensure_images_dir
         self._images_dir = images_dir
         self._source_files_dir = source_files_dir
         self.source_files_button: QPushButton | None = None
-        self._on_save = on_save
-        self._last_saved = markdown or ""
-        self._dirty = False
-        self._save_button: QPushButton | None = None
 
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
@@ -863,83 +854,7 @@ class MarkdownEditDialog(QDialog):
         self.text_edit.currentCharFormatChanged.connect(self._sync_format_actions)
         self.text_edit.cursorPositionChanged.connect(self._sync_format_actions)
         self.source_edit.cursorPositionChanged.connect(self._sync_format_actions)
-        self.text_edit.textChanged.connect(self._update_dirty_state)
-        self.source_edit.textChanged.connect(self._update_dirty_state)
         self._sync_format_actions()
-
-        buttons = QDialogButtonBox()
-        if on_save is not None:
-            save_btn = buttons.addButton(
-                "Сохранить", QDialogButtonBox.ButtonRole.AcceptRole
-            )
-            save_btn.setObjectName("primaryButton")
-            save_btn.setDefault(True)
-            save_btn.clicked.connect(self._save_requested)
-            self._save_button = save_btn
-            close_btn = buttons.addButton(
-                "Закрыть", QDialogButtonBox.ButtonRole.RejectRole
-            )
-            close_btn.clicked.connect(self.close)
-            save_action = QAction(self)
-            save_action.setShortcut(QKeySequence.StandardKey.Save)
-            save_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            save_action.triggered.connect(self._save_requested)
-            self.addAction(save_action)
-            self._save_action = save_action
-        else:
-            buttons.setStandardButtons(
-                QDialogButtonBox.StandardButton.Ok
-                | QDialogButtonBox.StandardButton.Cancel
-            )
-            buttons.accepted.connect(self.accept)
-            buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self._update_dirty_state()
-
-    def _update_dirty_state(self, *_args) -> None:
-        dirty = self.markdown != self._last_saved
-        self._dirty = dirty
-        if self._save_button is not None:
-            self._save_button.setEnabled(dirty)
-            self._save_button.setStyleSheet(
-                ""
-                if not dirty
-                else "background: #0d9488; color: #ffffff; font-weight: 600;"
-            )
-        base = self.windowTitle().rstrip(" *")
-        self.setWindowTitle(base + (" *" if dirty else ""))
-
-    def _save_requested(self, *_args) -> None:
-        if self._on_save is None:
-            return
-        markdown = self.markdown
-        if markdown == self._last_saved:
-            return
-        if not self._on_save(markdown):
-            return
-        self._last_saved = markdown
-        self._update_dirty_state()
-
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        if self._on_save is not None and self._dirty:
-            answer = QMessageBox.question(
-                self,
-                "Сохранить изменения?",
-                "Есть несохранённые изменения.",
-                QMessageBox.StandardButton.Save
-                | QMessageBox.StandardButton.Discard
-                | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Save,
-            )
-            if answer == QMessageBox.StandardButton.Cancel:
-                event.ignore()
-                return
-            if answer == QMessageBox.StandardButton.Save:
-                self._save_requested()
-                if self._dirty:
-                    event.ignore()
-                    return
-        super().closeEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -1367,6 +1282,162 @@ class MarkdownEditDialog(QDialog):
             QMessageBox.warning(self, "Файлы", str(exc))
 
 
+class MarkdownEditDialog(QDialog):
+    """Editable Text and Markdown views of one document, shown as a window."""
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        title: str = "Текст",
+        markdown: str = "",
+        ensure_images_dir: Callable[[], Path] | None = None,
+        images_dir: Path | None = None,
+        source_files_dir: Path | None = None,
+        show_source_files_button: bool = False,
+        image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
+        allow_images: bool = True,
+        on_save: Callable[[str], bool] | None = None,
+        open_task: Callable[[str], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumSize(1100, 520)
+        self.setStyleSheet("")
+        self._on_save = on_save
+        self._last_saved = markdown or ""
+        self._dirty = False
+        self._save_button: QPushButton | None = None
+
+        layout = QVBoxLayout(self)
+        self.editor = MarkdownEditor(
+            self,
+            markdown=markdown,
+            ensure_images_dir=ensure_images_dir,
+            images_dir=images_dir,
+            source_files_dir=source_files_dir,
+            show_source_files_button=show_source_files_button,
+            image_preview_width=image_preview_width,
+            allow_images=allow_images,
+            open_task=open_task,
+        )
+        layout.addWidget(self.editor, 1)
+
+        # Expose the editor's widgets so existing callers keep working.
+        self.text_edit = self.editor.text_edit
+        self.source_edit = self.editor.source_edit
+        self.mode_combo = self.editor.mode_combo
+        self.heading_combo = self.editor.heading_combo
+        self.toolbar = self.editor.toolbar
+        self.stack = self.editor.stack
+        self.source_files_button = self.editor.source_files_button
+
+        self.text_edit.textChanged.connect(self._update_dirty_state)
+        self.source_edit.textChanged.connect(self._update_dirty_state)
+
+        buttons = QDialogButtonBox()
+        if on_save is not None:
+            save_btn = buttons.addButton(
+                "Сохранить", QDialogButtonBox.ButtonRole.AcceptRole
+            )
+            save_btn.setObjectName("primaryButton")
+            save_btn.setDefault(True)
+            save_btn.clicked.connect(self._save_requested)
+            self._save_button = save_btn
+            close_btn = buttons.addButton(
+                "Закрыть", QDialogButtonBox.ButtonRole.RejectRole
+            )
+            close_btn.clicked.connect(self.close)
+            save_action = QAction(self)
+            save_action.setShortcut(QKeySequence.StandardKey.Save)
+            save_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            save_action.triggered.connect(self._save_requested)
+            self.addAction(save_action)
+            self._save_action = save_action
+        else:
+            buttons.setStandardButtons(
+                QDialogButtonBox.StandardButton.Ok
+                | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._update_dirty_state()
+
+    def __getattr__(self, name: str):
+        """Delegate editor internals (format actions, image_dir, …) to the body."""
+        if name.startswith("__"):
+            raise AttributeError(name)
+        editor = self.__dict__.get("editor")
+        if editor is not None:
+            return getattr(editor, name)
+        raise AttributeError(name)
+
+    @property
+    def markdown(self) -> str:
+        return self.editor.markdown
+
+    def set_markdown_mode(self, source: bool) -> None:
+        self.editor.set_markdown_mode(source)
+
+    def toggle_task_checkbox(self, index: int) -> bool:
+        return self.editor.toggle_task_checkbox(index)
+
+    def apply_link(self, url: str) -> None:
+        self.editor.apply_link(url)
+
+    def insert_image_from_path(self, path: str) -> bool:
+        return self.editor.insert_image_from_path(path)
+
+    def insert_image_bytes(self, data: bytes, name: str) -> bool:
+        return self.editor.insert_image_bytes(data, name)
+
+    def _update_dirty_state(self, *_args) -> None:
+        dirty = self.markdown != self._last_saved
+        self._dirty = dirty
+        if self._save_button is not None:
+            self._save_button.setEnabled(dirty)
+            self._save_button.setStyleSheet(
+                ""
+                if not dirty
+                else "background: #0d9488; color: #ffffff; font-weight: 600;"
+            )
+        base = self.windowTitle().rstrip(" *")
+        self.setWindowTitle(base + (" *" if dirty else ""))
+
+    def _save_requested(self, *_args) -> None:
+        if self._on_save is None:
+            return
+        markdown = self.markdown
+        if markdown == self._last_saved:
+            return
+        if not self._on_save(markdown):
+            return
+        self._last_saved = markdown
+        self._update_dirty_state()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._on_save is not None and self._dirty:
+            answer = QMessageBox.question(
+                self,
+                "Сохранить изменения?",
+                "Есть несохранённые изменения.",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if answer == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            if answer == QMessageBox.StandardButton.Save:
+                self._save_requested()
+                if self._dirty:
+                    event.ignore()
+                    return
+        super().closeEvent(event)
+
+
 class MarkdownEditRow(QWidget):
     """Markdown line plus «…» opening MarkdownEditDialog. Not an HTML field."""
 
@@ -1704,8 +1775,8 @@ def _source_span(edit: QPlainTextEdit) -> tuple[str, int, int]:
     return text, cursor.selectionStart(), cursor.selectionEnd()
 
 
-def _source_format_flags(dialog: MarkdownEditDialog) -> list[tuple[QAction, bool]]:
-    text, start, end = _source_span(dialog.source_edit)
+def _source_format_flags(editor: MarkdownEditor) -> list[tuple[QAction, bool]]:
+    text, start, end = _source_span(editor.source_edit)
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", start)
     if line_end < 0:
@@ -1713,39 +1784,39 @@ def _source_format_flags(dialog: MarkdownEditDialog) -> list[tuple[QAction, bool
     line = text[line_start:line_end]
     task = _TASK_RE.match(line) is not None
     return [
-        (dialog.bold_action, _is_wrapped(text, start, end, "**")),
-        (dialog.italic_action, _is_wrapped(text, start, end, "*")),
-        (dialog.strike_action, _is_wrapped(text, start, end, "~~")),
+        (editor.bold_action, _is_wrapped(text, start, end, "**")),
+        (editor.italic_action, _is_wrapped(text, start, end, "*")),
+        (editor.strike_action, _is_wrapped(text, start, end, "~~")),
         (
-            dialog.code_action,
+            editor.code_action,
             _is_wrapped(text, start, end, "`") or line.startswith("```"),
         ),
-        (dialog.quote_action, line.startswith(">")),
-        (dialog.bullet_action, _is_bullet_line(line) and not task),
-        (dialog.numbered_action, _ORDER_RE.match(line) is not None),
-        (dialog.todo_action, task),
+        (editor.quote_action, line.startswith(">")),
+        (editor.bullet_action, _is_bullet_line(line) and not task),
+        (editor.numbered_action, _ORDER_RE.match(line) is not None),
+        (editor.todo_action, task),
     ]
 
 
-def _text_format_flags(dialog: MarkdownEditDialog) -> list[tuple[QAction, bool]]:
-    cursor = dialog.text_edit.textCursor()
+def _text_format_flags(editor: MarkdownEditor) -> list[tuple[QAction, bool]]:
+    cursor = editor.text_edit.textCursor()
     fmt = cursor.charFormat()
     block = cursor.block()
     text_list = cursor.currentList()
     style = text_list.format().style() if text_list is not None else None
     todo = _checkbox_fragment(block) is not None
     return [
-        (dialog.bold_action, fmt.fontWeight() >= int(QFont.Weight.Bold)),
-        (dialog.italic_action, fmt.fontItalic()),
-        (dialog.strike_action, fmt.fontStrikeOut()),
+        (editor.bold_action, fmt.fontWeight() >= int(QFont.Weight.Bold)),
+        (editor.italic_action, fmt.fontItalic()),
+        (editor.strike_action, fmt.fontStrikeOut()),
         (
-            dialog.code_action,
+            editor.code_action,
             _is_mono_format(fmt) or _is_mono_format(block.charFormat()),
         ),
-        (dialog.quote_action, block.blockFormat().leftMargin() >= 20),
-        (dialog.bullet_action, style == QTextListFormat.Style.ListDisc and not todo),
-        (dialog.numbered_action, style == QTextListFormat.Style.ListDecimal),
-        (dialog.todo_action, todo),
+        (editor.quote_action, block.blockFormat().leftMargin() >= 20),
+        (editor.bullet_action, style == QTextListFormat.Style.ListDisc and not todo),
+        (editor.numbered_action, style == QTextListFormat.Style.ListDecimal),
+        (editor.todo_action, todo),
     ]
 
 
@@ -2010,15 +2081,15 @@ def _is_mono_format(fmt) -> bool:
     return "mono" in family or fmt.fontFixedPitch()
 
 
-def _current_heading_level(dialog: MarkdownEditDialog) -> int:
-    if dialog._showing_source():
-        text, start, _end = _source_span(dialog.source_edit)
+def _current_heading_level(editor: MarkdownEditor) -> int:
+    if editor._showing_source():
+        text, start, _end = _source_span(editor.source_edit)
         line_start = text.rfind("\n", 0, start) + 1
         line_end = text.find("\n", start)
         if line_end < 0:
             line_end = len(text)
         return _heading_level_from_line(text[line_start:line_end])
-    return dialog.text_edit.textCursor().block().blockFormat().headingLevel()
+    return editor.text_edit.textCursor().block().blockFormat().headingLevel()
 
 
 def _apply_font_scale(fmt: QTextCharFormat, source: QFont, scale: float) -> None:

@@ -74,7 +74,6 @@ from taskmanager.domain import (
 from taskmanager.domain.markdown_body import (
     preview_html,
     render_history_html,
-    render_markdown,
 )
 from taskmanager.infrastructure.filesystem import (
     existing_source_file_names,
@@ -122,7 +121,7 @@ from taskmanager.ui.dialogs import (
     SWATCH_SIZE,
     TaskDialog,
 )
-from taskmanager.ui.markdown_editor import MarkdownEditDialog
+from taskmanager.ui.markdown_editor import MarkdownEditDialog, MarkdownEditor
 from taskmanager.infrastructure.event_sounds import event_ping_path
 from taskmanager.ui.event_sound_player import EventSoundPlayer
 from taskmanager.ui.reminders_window import (
@@ -2169,7 +2168,8 @@ class MainWindow(QMainWindow):
             task,
             self.service,
             self.settings,
-            on_edit=self._edit_task,
+            save_field=self._save_non_modal_editor,
+            open_task=self.open_task_by_number,
         )
         index = self.tabs.addTab(widget, f"№{task.number}")
         self.tabs.tabBar().setTabData(index, task_id)
@@ -2181,7 +2181,7 @@ class MainWindow(QMainWindow):
             self._open_task_tab(task_id)
 
     def _refresh_task_tab(self, task_id: int) -> None:
-        """Rebuild a task's read-only detail tab in place after an edit."""
+        """Rebuild a task's detail tab in place after an edit."""
         for i in range(1, self.tabs.count()):
             if self.tabs.tabBar().tabData(i) != task_id:
                 continue
@@ -2192,7 +2192,11 @@ class MainWindow(QMainWindow):
             current = self.tabs.currentIndex() == i
             old_widget = self.tabs.widget(i)
             widget = _TaskDetailTab(
-                task, self.service, self.settings, on_edit=self._edit_task
+                task,
+                self.service,
+                self.settings,
+                save_field=self._save_non_modal_editor,
+                open_task=self.open_task_by_number,
             )
             self.tabs.removeTab(i)
             if old_widget is not None:
@@ -3576,21 +3580,78 @@ class _SourceItemPreviewDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class _EmbeddedFieldEditor(QWidget):
+    """MarkdownEditor with a «Сохранить» button, embedded in the task tab."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        markdown: str,
+        ensure_images_dir: Callable[[], Path] | None,
+        images_dir: Path | None,
+        source_files_dir: Path | None,
+        show_source_files_button: bool,
+        image_preview_width: int,
+        open_task: Callable[[str], None] | None,
+        on_save: Callable[[str], bool],
+    ) -> None:
+        super().__init__(parent)
+        self._on_save = on_save
+        self._last_saved = markdown or ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 4, 0, 0)
+        self.editor = MarkdownEditor(
+            self,
+            markdown=markdown,
+            ensure_images_dir=ensure_images_dir,
+            images_dir=images_dir,
+            source_files_dir=source_files_dir,
+            show_source_files_button=show_source_files_button,
+            image_preview_width=image_preview_width,
+            open_task=open_task,
+        )
+        layout.addWidget(self.editor, 1)
+        self.save_btn = QPushButton("Сохранить")
+        self.save_btn.setObjectName("primaryButton")
+        self.save_btn.setEnabled(False)
+        save_row = QHBoxLayout()
+        save_row.addStretch()
+        save_row.addWidget(self.save_btn)
+        layout.addLayout(save_row)
+        self.editor.text_edit.textChanged.connect(self._update_dirty)
+        self.editor.source_edit.textChanged.connect(self._update_dirty)
+        self.save_btn.clicked.connect(self._save)
+
+    def _update_dirty(self, *_args) -> None:
+        self.save_btn.setEnabled(self.editor.markdown != self._last_saved)
+
+    def _save(self, *_args) -> None:
+        markdown = self.editor.markdown
+        if markdown == self._last_saved:
+            return
+        if self._on_save(markdown):
+            self._last_saved = markdown
+            self._update_dirty()
+
+
 class _TaskDetailTab(QWidget):
-    """Read-only task detail page shown as a tab in dropdown project mode."""
+    """Task detail page shown as a tab in dropdown project mode."""
 
     def __init__(
         self,
         task: Task,
         service: TaskService,
         settings: Settings,
-        on_edit: Callable[[int], None],
+        save_field: Callable[[int, str, str], bool],
+        open_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self._task = task
         self._service = service
         self._settings = settings
-        self._on_edit = on_edit
+        self._save_field = save_field
+        self._open_task = open_task
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
@@ -3612,10 +3673,6 @@ class _TaskDetailTab(QWidget):
             meta.setStyleSheet("color: #64748b;")
             header.addWidget(meta)
         header.addStretch()
-        edit_btn = QPushButton("Изменить")
-        if task.id is not None:
-            edit_btn.clicked.connect(lambda: self._on_edit(task.id))
-        header.addWidget(edit_btn)
         outer.addLayout(header)
 
         images_dir: Path | None = None
@@ -3628,11 +3685,11 @@ class _TaskDetailTab(QWidget):
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
         tabs.addTab(
-            self._markdown_page(task.description, images_dir, "Нет описания"),
+            self._editable_field_page("description", task.description, images_dir),
             "Описание",
         )
         tabs.addTab(
-            self._markdown_page(task.comment, images_dir, "Нет комментария"),
+            self._editable_field_page("comment", task.comment, images_dir),
             "Комментарий",
         )
         tabs.addTab(self._history_page(), "История")
@@ -3655,16 +3712,36 @@ class _TaskDetailTab(QWidget):
         layout.addStretch()
         return page
 
-    def _markdown_page(
-        self, text: str, images_dir: Path | None, empty_hint: str
+    def _ensure_images_dir(self, task_id: int) -> Path:
+        images = self._service.open_task_folder(task_id) / IMAGES_DIR_NAME
+        images.mkdir(parents=True, exist_ok=True)
+        return images
+
+    def _editable_field_page(
+        self, field: str, text: str, images_dir: Path | None
     ) -> QWidget:
-        if not text.strip():
-            return self._placeholder(empty_hint)
-        browser = QTextBrowser()
-        browser.setOpenExternalLinks(True)
-        browser.setOpenLinks(True)
-        browser.setHtml(preview_html(text, images_dir=images_dir))
-        return browser
+        task_id = self._task.id
+        if task_id is None:
+            return self._placeholder("Заявка не сохранена")
+        files_dir: Path | None = None
+        if field == "description" and self._task.has_folder:
+            try:
+                files_dir = source_files_dir(
+                    self._service.task_folder_path(task_id)
+                )
+            except ServiceError:
+                files_dir = None
+        return _EmbeddedFieldEditor(
+            self,
+            markdown=text,
+            ensure_images_dir=lambda: self._ensure_images_dir(task_id),
+            images_dir=images_dir,
+            source_files_dir=files_dir,
+            show_source_files_button=field == "description",
+            image_preview_width=self._settings.image_preview_width,
+            open_task=self._open_task,
+            on_save=lambda md: self._save_field(task_id, field, md),
+        )
 
     def _history_page(self) -> QWidget:
         task = self._task

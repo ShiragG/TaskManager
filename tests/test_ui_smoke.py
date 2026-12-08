@@ -2528,3 +2528,72 @@ def test_refresh_task_tab_updates_snapshot(app_env, qtbot):
     assert new_widget._task.description == "новое"
     assert window.tabs.tabBar().tabData(1) == task.id
 
+
+def test_task_detail_tab_embeds_editors(app_env, qtbot):
+    from PySide6.QtWidgets import QPushButton
+
+    from taskmanager.ui.main_window import _EmbeddedFieldEditor
+    from taskmanager.ui.markdown_editor import MarkdownEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="9",
+            description="описание",
+            comment="комментарий",
+            create_folder=False,
+        )
+    )
+    _open_tab_for_number(window, service, "9")
+    widget, inner = _detail_inner_tabs(window, 1)
+    desc_page = inner.widget(0)
+    comment_page = inner.widget(1)
+    assert isinstance(desc_page, _EmbeddedFieldEditor)
+    assert isinstance(comment_page, _EmbeddedFieldEditor)
+    assert isinstance(desc_page.editor, MarkdownEditor)
+    assert isinstance(comment_page.editor, MarkdownEditor)
+    # «Изменить» кнопки больше нет
+    texts = {b.text() for b in widget.findChildren(QPushButton)}
+    assert "Изменить" not in texts
+
+
+def test_task_detail_tab_embedded_editor_saves(app_env, qtbot):
+    from PySide6.QtWidgets import QTabWidget
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import COL_DESCRIPTION, _EmbeddedFieldEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="E1",
+            description="старое",
+            create_folder=False,
+        )
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    widget = window.tabs.widget(1)
+    inner = widget.findChild(QTabWidget)
+    desc_page = inner.widget(0)
+    assert isinstance(desc_page, _EmbeddedFieldEditor)
+    assert not desc_page.save_btn.isEnabled()
+
+    desc_page.editor.set_markdown_mode(True)
+    desc_page.editor.source_edit.setPlainText("новое описание")
+    assert desc_page.save_btn.isEnabled()
+    desc_page.save_btn.click()
+
+    assert service.get_task(task.id).description == "новое описание"
+    table = window.current_table()
+    assert table is not None
+    row = _row_for_number(table, "E1")
+    assert table.item(row, COL_DESCRIPTION).text() == "новое описание"
+    assert not desc_page.save_btn.isEnabled()
+
