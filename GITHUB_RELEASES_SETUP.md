@@ -5,8 +5,9 @@
 ## 1. Версия
 
 1. Поднимите версию в `pyproject.toml` (`[project].version`).
-2. Синхронизируйте `_FALLBACK_VERSION` в `src/taskmanager/version.py`.
-3. Закоммитьте и создайте git-тег вида `vX.Y.Z` (например `v0.2.0`).
+2. Синхронизируйте `_FALLBACK_VERSION` в `src/taskmanager/version.py` и запись `taskmanager` в `uv.lock`.
+3. Добавьте раздел `## X.Y.Z` в начало `src/taskmanager/resources/whats_new.md` — что появилось или исправлено для пользователя. Окно «Что нового» открывается один раз после обновления, когда версия в заметках совпадает с текущей.
+4. Закоммитьте и создайте git-тег вида `vX.Y.Z` (например `v0.2.0`).
 
 ```bash
 git tag v0.2.0
