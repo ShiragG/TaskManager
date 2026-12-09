@@ -55,7 +55,7 @@ def _import_dialog(tmp_path: Path, qtbot, *, imported: list[str] | None = None):
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):

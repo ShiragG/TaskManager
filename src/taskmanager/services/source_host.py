@@ -28,6 +28,8 @@ from taskmanager.services.module_loader import (
 from taskmanager.services.module_install import install_module_zip, save_module_zip_bytes
 from taskmanager.services.settings_service import Settings, SourceModuleConfig
 from taskmanager.services.source_protocol import (
+    AUTH_PASSWORD,
+    AUTH_TOKEN,
     SourceDraft,
     SourceListPage,
     SourceModule,
@@ -84,6 +86,7 @@ def _row_to_config(row: dict, *, login: str = "") -> SourceModuleConfig:
         enabled=bool(row.get("enabled")),
         installed_version=str(row.get("installed_version") or ""),
         login=login,
+        auth_method=str(row.get("auth_method") or AUTH_PASSWORD),
         update_asset_name=str(row.get("update_asset_name") or ""),
         update_asset_pattern=str(row.get("update_asset_pattern") or ""),
     )
@@ -133,6 +136,7 @@ class SourceHost:
                 installed_version=cfg.installed_version,
                 update_asset_name=cfg.update_asset_name,
                 update_asset_pattern=cfg.update_asset_pattern,
+                auth_method=cfg.auth_method,
             )
             logger.info("Migrated source module %s from settings.json to SQLite", mid)
 
@@ -175,6 +179,7 @@ class SourceHost:
             installed_version=cfg.installed_version,
             update_asset_name=cfg.update_asset_name,
             update_asset_pattern=cfg.update_asset_pattern,
+            auth_method=cfg.auth_method,
         )
 
     def replace_registry(self, configs: list[SourceModuleConfig]) -> None:
@@ -217,6 +222,8 @@ class SourceHost:
     def _config_for_manifest(
         self, manifest: PluginManifest, configs: list[SourceModuleConfig]
     ) -> SourceModuleConfig:
+        declared = manifest.auth_methods or (AUTH_PASSWORD,)
+        default_method = declared[0]
         for cfg in configs:
             if cfg.module_id == manifest.id:
                 cfg.display_name = cfg.display_name or manifest.display_name
@@ -225,6 +232,9 @@ class SourceHost:
                     cfg.update_asset_name = manifest.update.asset_name
                 if manifest.update.asset_pattern and not cfg.update_asset_pattern:
                     cfg.update_asset_pattern = manifest.update.asset_pattern
+                # Reset a stored method that the module no longer declares.
+                if cfg.auth_method not in declared:
+                    cfg.auth_method = default_method
                 # Keep registry in sync with loaded zip metadata
                 self.repo.upsert_source_module(
                     module_id=cfg.module_id,
@@ -234,6 +244,7 @@ class SourceHost:
                     installed_version=cfg.installed_version,
                     update_asset_name=cfg.update_asset_name,
                     update_asset_pattern=cfg.update_asset_pattern,
+                    auth_method=cfg.auth_method,
                 )
                 return cfg
         # Auto-register discovered module (disabled until user enables)
@@ -243,6 +254,7 @@ class SourceHost:
             installed_version=manifest.version,
             enabled=False,
             github_repo="",
+            auth_method=default_method,
             update_asset_name=manifest.update.asset_name,
             update_asset_pattern=manifest.update.asset_pattern,
         )
@@ -254,6 +266,7 @@ class SourceHost:
             installed_version=cfg.installed_version,
             update_asset_name=cfg.update_asset_name,
             update_asset_pattern=cfg.update_asset_pattern,
+            auth_method=cfg.auth_method,
         )
         return cfg
 
@@ -287,9 +300,15 @@ class SourceHost:
         except KeyError as exc:
             raise SourceModuleError(f"Модуль «{module_id}» не найден") from exc
 
-    def set_credentials(self, module_id: str, login: str, password: str) -> None:
+    def set_credentials(
+        self,
+        module_id: str,
+        login: str,
+        password: str,
+        auth_method: str = AUTH_PASSWORD,
+    ) -> None:
         login = login.strip()
-        if not login:
+        if auth_method == AUTH_PASSWORD and not login:
             raise SourceModuleError("Логин не может быть пустым")
         try:
             cipher = encrypt_secret(password)
@@ -324,16 +343,25 @@ class SourceHost:
                 f"Нет сохранённых учётных данных для модуля «{module_id}»"
             )
         login, password = creds
+        auth_method = loaded.config.auth_method or AUTH_PASSWORD
         try:
-            loaded.module.configure(login=login, password=password)
+            loaded.module.configure(
+                login=login, password=password, auth_method=auth_method
+            )
         except SourceModuleError:
             raise
         except Exception as exc:
             raise SourceModuleError(str(exc), cause=exc) from exc
         return loaded.module
 
-    def check_login(self, module_id: str, login: str, password: str) -> None:
-        """Try login/password without persisting; refresh session catalogs on OK."""
+    def check_login(
+        self,
+        module_id: str,
+        login: str,
+        password: str,
+        auth_method: str = AUTH_PASSWORD,
+    ) -> None:
+        """Try credentials without persisting; refresh session catalogs on OK."""
         mid = (module_id or "").strip()
         if not mid:
             raise SourceModuleError("Модуль ещё не установлен")
@@ -343,12 +371,16 @@ class SourceHost:
                 loaded.load_error or f"Модуль «{mid}» не установлен"
             )
         login = login.strip()
-        if not login:
+        if auth_method == AUTH_PASSWORD and not login:
             raise SourceModuleError("Укажите логин")
         if not password:
-            raise SourceModuleError("Укажите пароль")
+            raise SourceModuleError(
+                "Укажите пароль" if auth_method == AUTH_PASSWORD else "Укажите токен"
+            )
         try:
-            loaded.module.configure(login=login, password=password)
+            loaded.module.configure(
+                login=login, password=password, auth_method=auth_method
+            )
             statuses = list(loaded.module.list_statuses())
             priorities = list(loaded.module.list_priorities())
         except SourceModuleError:
@@ -397,7 +429,10 @@ class SourceHost:
         try:
             creds = self.get_credentials(mid)
             if creds is not None:
-                module.configure(login=creds[0], password=creds[1])
+                auth_method = loaded.config.auth_method or AUTH_PASSWORD
+                module.configure(
+                    login=creds[0], password=creds[1], auth_method=auth_method
+                )
             statuses = list(module.list_statuses())
         except SourceModuleError as exc:
             return [], str(exc)

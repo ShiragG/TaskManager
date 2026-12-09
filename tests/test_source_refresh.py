@@ -26,7 +26,7 @@ class _FakeModule:
     api_version: str = "1"
     draft: SourceDraft | None = None
 
-    def configure(self, *, login: str, password: str) -> None:
+    def configure(self, *, login: str, password: str, auth_method: str = "password") -> None:
         return None
 
     def list_statuses(self):

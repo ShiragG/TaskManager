@@ -260,7 +260,7 @@ def test_import_dialog_empty_catalog_allows_list(tmp_path: Path, qtbot, monkeypa
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):
@@ -325,7 +325,7 @@ def test_import_dialog_scroll_appends_pages(tmp_path: Path, qtbot, monkeypatch):
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):
@@ -428,7 +428,7 @@ def test_import_dialog_checkboxes_and_already_imported(tmp_path: Path, qtbot, mo
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):

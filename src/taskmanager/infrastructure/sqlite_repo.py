@@ -245,7 +245,8 @@ class SqliteRepository:
                 enabled INTEGER NOT NULL DEFAULT 0,
                 installed_version TEXT NOT NULL DEFAULT '',
                 update_asset_name TEXT NOT NULL DEFAULT '',
-                update_asset_pattern TEXT NOT NULL DEFAULT ''
+                update_asset_pattern TEXT NOT NULL DEFAULT '',
+                auth_method TEXT NOT NULL DEFAULT 'password'
             )
             """
         )
@@ -261,6 +262,7 @@ class SqliteRepository:
         self._migrate_reminders_color()
         self._migrate_reminders_sound_path()
         self._migrate_event_text_markdown()
+        self._migrate_source_modules_auth_method()
 
     def _migrate_plain_columns(self) -> None:
         cols = {
@@ -466,6 +468,17 @@ class SqliteRepository:
         if "sound_path" in cols:
             return
         self._conn.execute("ALTER TABLE reminders ADD COLUMN sound_path TEXT")
+
+    def _migrate_source_modules_auth_method(self) -> None:
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(source_modules)").fetchall()
+        }
+        if "auth_method" in cols:
+            return
+        self._conn.execute(
+            "ALTER TABLE source_modules ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'"
+        )
 
     def _migrate_event_text_markdown(self) -> None:
         """Convert stored Event HTML to markdown once. Images are dropped."""
@@ -1115,7 +1128,7 @@ class SqliteRepository:
         rows = self._conn.execute(
             """
             SELECT module_id, github_repo, display_name, enabled, installed_version,
-                   update_asset_name, update_asset_pattern
+                   update_asset_name, update_asset_pattern, auth_method
             FROM source_modules
             ORDER BY display_name, module_id
             """
@@ -1126,7 +1139,7 @@ class SqliteRepository:
         row = self._conn.execute(
             """
             SELECT module_id, github_repo, display_name, enabled, installed_version,
-                   update_asset_name, update_asset_pattern
+                   update_asset_name, update_asset_pattern, auth_method
             FROM source_modules WHERE module_id = ?
             """,
             (module_id,),
@@ -1143,20 +1156,22 @@ class SqliteRepository:
         installed_version: str = "",
         update_asset_name: str = "",
         update_asset_pattern: str = "",
+        auth_method: str = "password",
     ) -> None:
         self._conn.execute(
             """
             INSERT INTO source_modules (
                 module_id, github_repo, display_name, enabled, installed_version,
-                update_asset_name, update_asset_pattern
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                update_asset_name, update_asset_pattern, auth_method
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(module_id) DO UPDATE SET
                 github_repo = excluded.github_repo,
                 display_name = excluded.display_name,
                 enabled = excluded.enabled,
                 installed_version = excluded.installed_version,
                 update_asset_name = excluded.update_asset_name,
-                update_asset_pattern = excluded.update_asset_pattern
+                update_asset_pattern = excluded.update_asset_pattern,
+                auth_method = excluded.auth_method
             """,
             (
                 module_id,
@@ -1166,6 +1181,7 @@ class SqliteRepository:
                 installed_version,
                 update_asset_name,
                 update_asset_pattern,
+                auth_method,
             ),
         )
         self._conn.commit()

@@ -7,6 +7,7 @@ import logging
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -25,7 +26,12 @@ from taskmanager.services.settings_service import (
     SourceStatusHighlight,
 )
 from taskmanager.services.source_host import SourceHost
-from taskmanager.services.source_protocol import SourceModuleError
+from taskmanager.services.source_protocol import (
+    AUTH_LABELS,
+    AUTH_PASSWORD,
+    AUTH_TOKEN,
+    SourceModuleError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +81,7 @@ class SourceModulesSettingsWidget(QWidget):
                 w.deleteLater()
         self._rows.clear()
 
-        configs: list[SourceModuleConfig] = []
+        rows: list[tuple[SourceModuleConfig, tuple[str, ...]]] = []
         if self._host is not None:
             seen: set[str] = set()
             for loaded in self._host.list_loaded():
@@ -84,16 +90,27 @@ class SourceModulesSettingsWidget(QWidget):
                 if str(key) in seen:
                     continue
                 seen.add(str(key))
-                configs.append(cfg)
-        for cfg in configs:
-            self._add_row(cfg)
+                methods = (
+                    loaded.manifest.auth_methods
+                    if loaded.manifest is not None
+                    else (AUTH_PASSWORD,)
+                )
+                rows.append((cfg, methods))
+        for cfg, methods in rows:
+            self._add_row(cfg, auth_methods=methods)
 
     def _add_blank(self) -> None:
-        self._add_row(SourceModuleConfig())
+        self._add_row(SourceModuleConfig(), auth_methods=(AUTH_PASSWORD,))
 
-    def _add_row(self, cfg: SourceModuleConfig) -> None:
+    def _add_row(
+        self, cfg: SourceModuleConfig, *, auth_methods: tuple[str, ...] = (AUTH_PASSWORD,)
+    ) -> None:
         row = _ModuleRow(
-            cfg, host=self._host, settings=self._settings, parent=self
+            cfg,
+            host=self._host,
+            settings=self._settings,
+            auth_methods=auth_methods,
+            parent=self,
         )
         row.deleted.connect(self._on_row_deleted)
         self._rows.append(row)
@@ -129,6 +146,7 @@ class _ModuleRow(QGroupBox):
         *,
         host: SourceHost | None,
         settings: Settings | None = None,
+        auth_methods: tuple[str, ...] = (AUTH_PASSWORD,),
         parent=None,
     ) -> None:
         title = cfg.display_name or cfg.module_id or "Модуль источника"
@@ -139,6 +157,7 @@ class _ModuleRow(QGroupBox):
         self._display_name = cfg.display_name
         self._update_asset_name = cfg.update_asset_name
         self._update_asset_pattern = cfg.update_asset_pattern
+        self._auth_methods = auth_methods or (AUTH_PASSWORD,)
         self._password_dirty = False
         self._highlight_module_id: str | None = None
         self._status_colors: dict[str, str] = {}
@@ -172,14 +191,30 @@ class _ModuleRow(QGroupBox):
         self.version_label = QLabel(cfg.installed_version or "не установлен")
         form.addRow("Версия", self.version_label)
 
+        self.auth_combo = QComboBox()
+        for method in self._auth_methods:
+            self.auth_combo.addItem(AUTH_LABELS.get(method, method), method)
+        if self.auth_combo.count() == 0:
+            self.auth_combo.addItem(AUTH_LABELS[AUTH_PASSWORD], AUTH_PASSWORD)
+        current_idx = self.auth_combo.findData(cfg.auth_method)
+        self.auth_combo.setCurrentIndex(current_idx if current_idx >= 0 else 0)
+        self.auth_combo.currentIndexChanged.connect(self._on_auth_method_changed)
+        form.addRow("Способ авторизации", self.auth_combo)
+
         self.login_edit = QLineEdit(cfg.login)
         form.addRow("Логин", self.login_edit)
 
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_edit.setPlaceholderText("••••••••")
-        self.password_edit.textChanged.connect(self._on_password_changed)
+        self.password_edit.textChanged.connect(self._on_secret_changed)
         form.addRow("Пароль", self.password_edit)
+
+        self.token_edit = QLineEdit()
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setPlaceholderText("••••••••")
+        self.token_edit.textChanged.connect(self._on_secret_changed)
+        form.addRow("Токен", self.token_edit)
 
         auth_row = QHBoxLayout()
         self.auth_check_btn = QPushButton("Проверить вход")
@@ -212,8 +247,12 @@ class _ModuleRow(QGroupBox):
             except SourceModuleError:
                 creds = None
             if creds is not None:
-                self.login_edit.setText(creds[0])
+                if self._current_auth_method() == AUTH_TOKEN:
+                    self.token_edit.setText(creds[1])
+                else:
+                    self.login_edit.setText(creds[0])
         self._load_highlight(self._module_id)
+        self._on_auth_method_changed()
 
     def _load_highlight(self, module_id: str) -> None:
         mid = (module_id or "").strip()
@@ -291,12 +330,40 @@ class _ModuleRow(QGroupBox):
             return
         self._status_colors, self._status_labels = dialog.collect()
 
-    def _on_password_changed(self, _text: str) -> None:
+    def _current_auth_method(self) -> str:
+        method = self.auth_combo.currentData()
+        return str(method) if method else AUTH_PASSWORD
+
+    def _on_auth_method_changed(self, *_args) -> None:
+        method = self._current_auth_method()
+        is_token = method == AUTH_TOKEN
+        for widget in (self.login_edit, self.password_edit):
+            widget.setVisible(not is_token)
+        self.token_edit.setVisible(is_token)
+
+    def _refresh_auth_combo(self, auth_methods: tuple[str, ...]) -> None:
+        """Rebuild the method selector from a freshly loaded manifest."""
+        methods = auth_methods or (AUTH_PASSWORD,)
+        self._auth_methods = methods
+        current = self._current_auth_method()
+        self.auth_combo.blockSignals(True)
+        try:
+            self.auth_combo.clear()
+            for method in methods:
+                self.auth_combo.addItem(AUTH_LABELS.get(method, method), method)
+            idx = self.auth_combo.findData(current)
+            self.auth_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.auth_combo.blockSignals(False)
+        self._on_auth_method_changed()
+
+    def _on_secret_changed(self, _text: str) -> None:
         self._password_dirty = True
 
-    def _resolve_password_for_check(self) -> str | None:
-        """Password from the form, or saved credentials if the field is empty."""
-        typed = self.password_edit.text()
+    def _resolve_secret_for_check(self) -> str | None:
+        """Secret from the form, or saved credentials if the field is empty."""
+        method = self._current_auth_method()
+        typed = self.token_edit.text() if method == AUTH_TOKEN else self.password_edit.text()
         if typed:
             return typed
         module_id = (self._module_id or "").strip()
@@ -308,9 +375,10 @@ class _ModuleRow(QGroupBox):
             return None
         if existing is None:
             return None
-        login = self.login_edit.text().strip()
-        if existing[0] != login:
-            return None
+        if method == AUTH_PASSWORD:
+            login = self.login_edit.text().strip()
+            if existing[0] != login:
+                return None
         return existing[1]
 
     def _check_login(self) -> None:
@@ -323,18 +391,21 @@ class _ModuleRow(QGroupBox):
                 self, "Модуль", "Сначала установите модуль (скачайте zip)"
             )
             return
-        login = self.login_edit.text().strip()
-        password = self._resolve_password_for_check()
-        if not login:
+        method = self._current_auth_method()
+        secret = self._resolve_secret_for_check()
+        login = "" if method == AUTH_TOKEN else self.login_edit.text().strip()
+        if method == AUTH_PASSWORD and not login:
             QMessageBox.warning(self, "Модуль", "Укажите логин")
             return
-        if not password:
-            QMessageBox.warning(self, "Модуль", "Укажите пароль")
+        if not secret:
+            QMessageBox.warning(
+                self, "Модуль", "Укажите пароль" if method == AUTH_PASSWORD else "Укажите токен"
+            )
             return
         self.auth_status.setText("Проверка…")
         self.auth_status.setStyleSheet("color: #64748b;")
         try:
-            self._host.check_login(module_id, login, password)
+            self._host.check_login(module_id, login, secret, auth_method=method)
         except SourceModuleError as exc:
             logger.warning("Auth check failed module=%s: %s", module_id, exc)
             self.auth_status.setText(str(exc))
@@ -355,16 +426,25 @@ class _ModuleRow(QGroupBox):
             or (self.title() if self.title() != "Модуль источника" else ""),
             installed_version=version_text if version_text != "не установлен" else "",
             login=self.login_edit.text().strip(),
+            auth_method=self._current_auth_method(),
             update_asset_name=self._update_asset_name,
             update_asset_pattern=self._update_asset_pattern,
         )
 
     def save_credentials_if_needed(self, host: SourceHost) -> None:
         module_id = self._module_id.strip() if self._module_id else ""
-        login = self.login_edit.text().strip()
-        if not module_id or not login:
+        method = self._current_auth_method()
+        if not module_id:
             return
-        if not self._password_dirty and not self.password_edit.text():
+        if method == AUTH_TOKEN:
+            secret_field = self.token_edit
+            login = ""
+        else:
+            secret_field = self.password_edit
+            login = self.login_edit.text().strip()
+        if method == AUTH_PASSWORD and not login:
+            return
+        if not self._password_dirty and not secret_field.text():
             existing = None
             try:
                 existing = host.get_credentials(module_id)
@@ -372,15 +452,15 @@ class _ModuleRow(QGroupBox):
                 existing = None
             if existing is None:
                 return
-            if existing[0] != login:
-                host.set_credentials(module_id, login, existing[1])
+            if method == AUTH_PASSWORD and existing[0] != login:
+                host.set_credentials(module_id, login, existing[1], auth_method=method)
             return
-        password = self.password_edit.text()
-        if not password:
+        secret = secret_field.text()
+        if not secret:
             return
-        host.set_credentials(module_id, login, password)
+        host.set_credentials(module_id, login, secret, auth_method=method)
         self._password_dirty = False
-        self.password_edit.clear()
+        secret_field.clear()
 
     def _check_release(self) -> None:
         url = self.github_edit.text().strip()
@@ -427,6 +507,7 @@ class _ModuleRow(QGroupBox):
         self.id_label.setText(manifest.id)
         self.version_label.setText(manifest.version)
         self.setTitle(manifest.display_name)
+        self._refresh_auth_combo(manifest.auth_methods)
         QMessageBox.information(
             self,
             "Модуль",

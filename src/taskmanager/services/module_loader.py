@@ -14,6 +14,8 @@ from typing import Any
 
 from taskmanager.infrastructure.paths import app_dir
 from taskmanager.services.source_protocol import (
+    AUTH_PASSWORD,
+    KNOWN_AUTH_METHODS,
     SourceModule,
     SourceModuleError,
     SourceUpdateChannel,
@@ -32,6 +34,7 @@ class PluginManifest:
     entry: str  # "package.module:ClassName"
     path: Path
     update: SourceUpdateChannel = SourceUpdateChannel()
+    auth_methods: tuple[str, ...] = (AUTH_PASSWORD,)
 
 
 def modules_dir(base: Path | None = None) -> Path:
@@ -80,6 +83,22 @@ def _parse_update_channel(data: dict[str, Any]) -> SourceUpdateChannel:
     )
 
 
+def _parse_auth_methods(data: dict[str, Any]) -> tuple[str, ...]:
+    """Read the declared auth methods; first one is the module's default.
+
+    Unknown methods are dropped; empty/absent falls back to password-only.
+    """
+    raw = data.get("auth")
+    if not isinstance(raw, list):
+        return (AUTH_PASSWORD,)
+    methods: list[str] = []
+    for item in raw:
+        name = str(item).strip()
+        if name in KNOWN_AUTH_METHODS and name not in methods:
+            methods.append(name)
+    return tuple(methods) if methods else (AUTH_PASSWORD,)
+
+
 def parse_manifest(data: dict[str, Any], path: Path) -> PluginManifest:
     required = ("id", "display_name", "version", "api_version", "entry")
     missing = [k for k in required if not str(data.get(k, "")).strip()]
@@ -95,6 +114,7 @@ def parse_manifest(data: dict[str, Any], path: Path) -> PluginManifest:
         entry=str(data["entry"]).strip(),
         path=path,
         update=_parse_update_channel(data),
+        auth_methods=_parse_auth_methods(data),
     )
 
 

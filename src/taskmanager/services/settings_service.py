@@ -9,6 +9,7 @@ from taskmanager.domain import WorkflowStatus
 from taskmanager.infrastructure.event_sounds import parse_event_sound_path
 from taskmanager.infrastructure.paths import resolve_work_dir
 from taskmanager.services.hotkeys import default_hotkeys_copy, normalize_hotkeys
+from taskmanager.services.source_protocol import AUTH_PASSWORD, KNOWN_AUTH_METHODS
 
 
 DEFAULT_COLORS = {
@@ -121,6 +122,7 @@ class SourceModuleConfig:
     display_name: str = ""
     installed_version: str = ""
     login: str = ""  # mirrored for UI convenience; password never stored here
+    auth_method: str = AUTH_PASSWORD  # selected auth method (see source_protocol)
     update_asset_name: str = ""
     update_asset_pattern: str = ""
 
@@ -132,6 +134,7 @@ class SourceModuleConfig:
             "display_name": self.display_name,
             "installed_version": self.installed_version,
             "login": self.login,
+            "auth_method": self.auth_method,
             "update_asset_name": self.update_asset_name,
             "update_asset_pattern": self.update_asset_pattern,
         }
@@ -146,6 +149,11 @@ class SourceModuleConfig:
             display_name=str(data.get("display_name") or ""),
             installed_version=str(data.get("installed_version") or ""),
             login=str(data.get("login") or ""),
+            auth_method=(
+                str(data.get("auth_method") or AUTH_PASSWORD)
+                if (data.get("auth_method") or AUTH_PASSWORD) in KNOWN_AUTH_METHODS
+                else AUTH_PASSWORD
+            ),
             update_asset_name=str(
                 data.get("update_asset_name") or update.get("asset_name") or ""
             ),

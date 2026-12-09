@@ -8,6 +8,17 @@ from typing import Protocol, runtime_checkable
 # Major API version supported by this TaskManager build.
 SUPPORTED_API_MAJOR = 1
 
+# Auth method identifiers declared by modules in plugin.json ("auth": [...]).
+AUTH_PASSWORD = "password"  # login + password
+AUTH_TOKEN = "token"  # single API token
+KNOWN_AUTH_METHODS = frozenset({AUTH_PASSWORD, AUTH_TOKEN})
+
+# Human labels for the auth-method selector in module settings.
+AUTH_LABELS = {
+    AUTH_PASSWORD: "Логин / пароль",
+    AUTH_TOKEN: "Токен",
+}
+
 
 @dataclass(frozen=True)
 class SourceItemSummary:
@@ -107,8 +118,19 @@ class SourceModule(Protocol):
     @property
     def api_version(self) -> str: ...
 
-    def configure(self, *, login: str, password: str) -> None:
-        """Provide credentials; JWT is kept in module memory for the session."""
+    def configure(
+        self,
+        *,
+        login: str = "",
+        password: str = "",
+        auth_method: str = AUTH_PASSWORD,
+    ) -> None:
+        """Provide credentials; kept in module memory for the session.
+
+        ``password`` is the generic secret: the password when auth_method is
+        ``password``, the API token when auth_method is ``token`` (login may
+        then be empty).
+        """
         ...
 
     def list_statuses(self) -> list[SourceStatusOption]: ...

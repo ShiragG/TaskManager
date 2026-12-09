@@ -157,7 +157,7 @@ def test_refresh_same_picture_reuses_hash_filename(tmp_path: Path, monkeypatch):
     assert len(first) == 1
 
     class _Mod:
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def get_item(self, external_id):
@@ -216,7 +216,7 @@ def test_refresh_does_not_delete_orphan_hash_files(tmp_path: Path, monkeypatch):
     orphan.write_bytes(b"leftover")
 
     class _Mod:
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def get_item(self, external_id):
@@ -263,7 +263,7 @@ def test_existing_hex_in_sqlite_unchanged_until_refresh(tmp_path: Path, monkeypa
     assert not list(folder.glob("*.png"))
 
     class _Mod:
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def get_item(self, external_id):

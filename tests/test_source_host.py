@@ -85,7 +85,7 @@ class Plugin:
     version = "0.0.1"
     api_version = %r
 
-    def configure(self, *, login, password):
+    def configure(self, *, login, password, auth_method="password"):
         self._login = login
 
     def list_statuses(self):
@@ -281,7 +281,7 @@ def test_catalog_cache_and_import_blocked_on_error(tmp_path: Path, monkeypatch):
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):
@@ -333,7 +333,7 @@ def test_catalog_cache_success(tmp_path: Path, monkeypatch):
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):
@@ -387,7 +387,7 @@ def test_empty_catalog_is_not_error(tmp_path: Path, monkeypatch):
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             return None
 
         def list_statuses(self):
@@ -445,7 +445,7 @@ def test_check_login_refreshes_catalog_without_persist(tmp_path: Path):
         version = "1"
         api_version = "1"
 
-        def configure(self, *, login, password):
+        def configure(self, *, login, password, auth_method="password"):
             calls.append((login, password))
 
         def list_statuses(self):
@@ -608,7 +608,7 @@ def test_status_catalog_disabled_module_and_cache(tmp_path: Path, monkeypatch):
         def __init__(self) -> None:
             self.configured = False
 
-        def configure(self, *, login: str, password: str) -> None:
+        def configure(self, *, login: str, password: str, auth_method: str = "password") -> None:
             self.configured = True
 
         def list_statuses(self):
