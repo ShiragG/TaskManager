@@ -13,8 +13,32 @@ A work request represented by a SQLite record; an on-disk folder is optional (`h
 _Avoid_: ticket, issue, case, job
 
 **Project** (проект):
-A named grouping of tasks shown as a tab in the main window; may map to a folder under the work directory when foldered tasks need one.
+A named grouping of tasks, chosen in the main window either by a dropdown list (the default **Режим выпадающего списка**) or as a top-level tab (**Режим вкладок**); may map to a folder under the work directory when foldered tasks need one.
 _Avoid_: directory, folder (for the grouping), workspace, category
+
+**Режим выпадающего списка**:
+Project display mode where projects are selected in a dropdown (`project_combo`) and the first permanent tab «Заявки» lists the current project's tasks; each task opens in its own closable **Вкладка заявки**. This is the default mode.
+_Avoid_: список заявок (as the mode name), dropdown tab
+
+**Режим вкладок**:
+Project display mode where each project is a top-level tab in the main window; there is no task-detail tab.
+_Avoid_: tab mode (as a loose phrase), список заявок
+
+**Вкладка «Заявки»**:
+The permanent first tab in **Режим выпадающего списка**, showing the table of tasks for the project selected in the dropdown. It is never closable.
+_Avoid_: список заявок (as a tab label context is fine), таблица проекта
+
+**Вкладка заявки**:
+A closable detail tab in **Режим выпадающего списка** showing one task's pages (Описание / Комментарий / История / События / Ссылки / Файлы). The tab title is `№{number}` plus ` · {project name}` when that task's project differs from the one selected in the dropdown.
+_Avoid_: карточка заявки, страница заявки (as the entity), диалог заявки
+
+**Текущая заявка**:
+In **Режим выпадающего списка**, the task whose **Вкладка заявки** is focused; toolbar and context actions (Изменить, Удалить, Скрыть, Обновить и т. д.) act on it. When the «Заявки» tab is focused, the current task is the table selection instead.
+_Avoid_: выделенная заявка (only when a tab is focused), активная заявка
+
+**Несохранённые изменения**:
+Edits to Описание or Комментарий on a **Вкладка заявки** that are not yet saved. Marked with an asterisk ` *` in the tab title (`№123 *`), a «Сохранить»/«Отменить изменения» button state, and a Сохранить / Не сохранять / Отмена prompt on tab or window close. Saved with Ctrl+S.
+_Avoid_: грязная вкладка, модификация, черновик
 
 **Archive**:
 The inactive state of a task: status `archived`, with a physical folder move under the archive root as `{YYYY_MM}/{archive_project_folder}/{folder_name}` only when the task has a folder (`archive_project_folder` is the sanitized project name snapshotted at archive time; renaming the project later does not move archived folders). Archive can be browsed and a task **Restored** (returned to active).

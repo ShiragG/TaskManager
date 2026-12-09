@@ -2601,3 +2601,173 @@ def test_task_detail_tab_embedded_editor_saves(app_env, qtbot):
     assert table.item(row, COL_DESCRIPTION).text() == "новое описание"
     assert not desc_page.save_btn.isEnabled()
 
+
+def test_active_task_ids_uses_open_tab(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="1", create_folder=False)
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    assert window.tabs.currentIndex() == 1
+    assert window._active_task_ids() == [task.id]
+    assert window._active_task_id() == task.id
+
+    # «Заявки» list tab with no selection -> empty active set
+    window.tabs.setCurrentIndex(0)
+    assert window._active_task_ids() == []
+
+
+def test_task_tab_dirty_indicator_and_revert(app_env, qtbot):
+    from PySide6.QtWidgets import QTabWidget
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import _EmbeddedFieldEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id, number="1", description="старое", create_folder=False
+        )
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    assert window.tabs.tabText(1) == "№1"
+
+    widget = window.tabs.widget(1)
+    inner = widget.findChild(QTabWidget)
+    desc_page = inner.widget(0)
+    assert isinstance(desc_page, _EmbeddedFieldEditor)
+    assert not desc_page.is_dirty()
+    assert not window._has_dirty_task_tab()
+
+    desc_page.editor.set_markdown_mode(True)
+    desc_page.editor.source_edit.setPlainText("новое описание")
+
+    assert desc_page.is_dirty()
+    assert window.tabs.tabText(1) == "№1 *"
+    assert window._has_dirty_task_tab()
+
+    desc_page.revert_btn.click()
+
+    assert not desc_page.is_dirty()
+    assert window.tabs.tabText(1) == "№1"
+    assert not window._has_dirty_task_tab()
+    assert service.get_task(task.id).description == "старое"
+
+
+def test_task_tab_label_includes_other_project(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    a = service.create_project("Проект А")
+    b = service.create_project("Проект Б")
+    task = service.create_task(
+        CreateTaskRequest(project_id=b.id, number="7", create_folder=False)
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    assert window.tabs.tabText(1) == "№7 · Проект Б"
+
+    window.project_combo.setCurrentIndex(window.project_combo.findData(b.id))
+    assert window.tabs.tabText(1) == "№7"
+
+
+def test_refresh_action_single_vs_bulk(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    source_task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="S",
+            create_folder=False,
+            source_module_id="m",
+            external_id="1",
+        )
+    )
+    plain_task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="P", create_folder=False)
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+
+    # list tab -> bulk label
+    assert window.act_refresh_all_source.text() == "Обновить все…"
+
+    # open source task tab -> single label, enabled
+    window._open_task_tab(source_task.id)
+    assert window.act_refresh_all_source.text() == "Обновить"
+    assert window.act_refresh_all_source.isEnabled()
+
+    # open plain (no source) task tab -> single label, disabled
+    window._open_task_tab(plain_task.id)
+    assert window.act_refresh_all_source.text() == "Обновить"
+    assert not window.act_refresh_all_source.isEnabled()
+
+
+def test_selection_counter_hidden_on_task_tab(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="1", create_folder=False)
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+
+    window.tabs.setCurrentIndex(0)
+    assert window._selection_count.text() == "Заявок: 1"
+
+    window._open_task_tab(task.id)
+    assert window._selection_count.text() == ""
+
+
+def test_close_dirty_tab_prompts(app_env, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QTabWidget
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import _EmbeddedFieldEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id, number="1", description="старое", create_folder=False
+        )
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    widget = window.tabs.widget(1)
+    inner = widget.findChild(QTabWidget)
+    desc_page = inner.widget(0)
+    assert isinstance(desc_page, _EmbeddedFieldEditor)
+    desc_page.editor.set_markdown_mode(True)
+    desc_page.editor.source_edit.setPlainText("новое")
+    assert desc_page.is_dirty()
+
+    answers = ["cancel"]
+    monkeypatch.setattr(
+        window, "_ask_save_discard_or_cancel", lambda: answers.pop(0)
+    )
+    window._on_task_tab_close_requested(1)
+    assert window.tabs.count() == 2  # отмена -> вкладка осталась
+
+    answers = ["discard"]
+    window._on_task_tab_close_requested(1)
+    assert window.tabs.count() == 1  # не сохранять -> вкладка закрыта
+

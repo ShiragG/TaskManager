@@ -997,6 +997,14 @@ class MarkdownEditor(QWidget):
         _strip_editor_trailing_spaces(self.text_edit)
         self.text_edit.document().clearUndoRedoStacks()
 
+    def reset_to(self, markdown: str) -> None:
+        """Reset both views to ``markdown``, clearing undo history."""
+        if not self._allow_images:
+            markdown = strip_markdown_images(markdown)
+        self._load_text(markdown)
+        self.source_edit.setPlainText(markdown)
+        self._sync_format_actions()
+
     def _text_to_markdown(self) -> str:
         return document_to_markdown(self.text_edit.document())
 

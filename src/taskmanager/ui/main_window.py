@@ -361,6 +361,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_central()
         self._build_shortcuts()
+        self._build_tab_shortcuts()
         self._sync_mode_actions()
         self._setup_reminder_notifications()
 
@@ -386,7 +387,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_import_source)
 
         self.act_refresh_all_source = QAction("Обновить все…", self)
-        self.act_refresh_all_source.triggered.connect(self.refresh_all_from_source)
+        self.act_refresh_all_source.triggered.connect(self._on_refresh_action)
         tb.addAction(self.act_refresh_all_source)
 
         self.act_edit = QAction("Изменить", self)
@@ -583,7 +584,7 @@ class MainWindow(QMainWindow):
         self.palette_layout.addStretch()
 
     def _apply_color_to_selection(self, color: str | None) -> None:
-        task_ids = self.selected_task_ids()
+        task_ids = self._active_task_ids()
         if not task_ids:
             self._status_result("Выберите заявку, чтобы задать цвет")
             return
@@ -624,8 +625,26 @@ class MainWindow(QMainWindow):
         except ServiceError:
             return f"#{task_id}"
 
+    def _active_task_ids(self) -> list[int]:
+        """Tasks the toolbar and context actions should act on.
+
+        In dropdown mode a focused task tab is the single active task;
+        otherwise the selection in the current table.
+        """
+        if self._dropdown_mode:
+            index = self.tabs.currentIndex()
+            if index > 0:
+                data = self.tabs.tabBar().tabData(index)
+                if data is not None:
+                    return [int(data)]
+        return self.selected_task_ids()
+
+    def _active_task_id(self) -> int | None:
+        ids = self._active_task_ids()
+        return ids[0] if len(ids) == 1 else None
+
     def _require_single_task_id(self) -> int | None:
-        ids = self.selected_task_ids()
+        ids = self._active_task_ids()
         if len(ids) != 1:
             QMessageBox.information(self, "Уведомление", MSG_SELECT_ONE)
             return None
@@ -673,6 +692,41 @@ class MainWindow(QMainWindow):
         self.search_edit.setFocus()
         self.search_edit.selectAll()
 
+    def _build_tab_shortcuts(self) -> None:
+        close_sc = QShortcut(QKeySequence("Ctrl+W"), self)
+        close_sc.activated.connect(self._close_current_task_tab)
+        next_sc = QShortcut(QKeySequence("Ctrl+Tab"), self)
+        next_sc.activated.connect(self._next_task_tab)
+        prev_sc = QShortcut(QKeySequence("Ctrl+Shift+Tab"), self)
+        prev_sc.activated.connect(self._prev_task_tab)
+        next_pg = QShortcut(QKeySequence("Ctrl+PgDown"), self)
+        next_pg.activated.connect(self._next_task_tab)
+        prev_pg = QShortcut(QKeySequence("Ctrl+PgUp"), self)
+        prev_pg.activated.connect(self._prev_task_tab)
+
+    def _close_current_task_tab(self) -> None:
+        if not self._dropdown_mode:
+            return
+        index = self.tabs.currentIndex()
+        if index > 0:
+            self._on_task_tab_close_requested(index)
+
+    def _next_task_tab(self) -> None:
+        if not self._dropdown_mode or self.tabs.count() <= 1:
+            return
+        index = self.tabs.currentIndex() + 1
+        if index >= self.tabs.count():
+            index = 0
+        self.tabs.setCurrentIndex(index)
+
+    def _prev_task_tab(self) -> None:
+        if not self._dropdown_mode or self.tabs.count() <= 1:
+            return
+        index = self.tabs.currentIndex() - 1
+        if index < 0:
+            index = self.tabs.count() - 1
+        self.tabs.setCurrentIndex(index)
+
     def _sync_mode_actions(self) -> None:
         archive = self._show_archive
         hidden = self._show_hidden
@@ -680,11 +734,24 @@ class MainWindow(QMainWindow):
         self.act_import_source.setEnabled(
             not archive and not self._bulk_refresh_running
         )
-        self.act_refresh_all_source.setEnabled(
-            not archive
-            and not self._bulk_refresh_running
-            and self._visible_source_task_count() > 0
-        )
+        active_task_id = self._active_task_id() if self._dropdown_mode else None
+        if active_task_id is not None:
+            self.act_refresh_all_source.setText("Обновить")
+            task_has_source = False
+            try:
+                task_has_source = self.service.get_task(active_task_id).has_source
+            except ServiceError:
+                task_has_source = False
+            self.act_refresh_all_source.setEnabled(
+                not archive and not self._bulk_refresh_running and task_has_source
+            )
+        else:
+            self.act_refresh_all_source.setText("Обновить все…")
+            self.act_refresh_all_source.setEnabled(
+                not archive
+                and not self._bulk_refresh_running
+                and self._visible_source_task_count() > 0
+            )
         self.act_archive.setVisible(not archive)
         self.act_restore.setVisible(archive)
         self.act_hide.setVisible(not archive and not hidden)
@@ -780,14 +847,23 @@ class MainWindow(QMainWindow):
         if not self._dropdown_mode:
             return
         self._fill_project_table()
+        self._refresh_task_tab_labels()
 
-    def _on_task_tab_close_requested(self, index: int) -> None:
+    def _on_task_tab_close_requested(self, index: int, *, force: bool = False) -> None:
         if index <= 0:
             return
         widget = self.tabs.widget(index)
+        if not force and isinstance(widget, _TaskDetailTab) and widget.is_dirty():
+            answer = self._ask_save_discard_or_cancel()
+            if answer == "save":
+                if not widget.save_all():
+                    return
+            elif answer == "cancel":
+                return
         self.tabs.removeTab(index)
         if widget is not None:
             widget.deleteLater()
+        self._sync_mode_actions()
 
     def _close_task_tabs(
         self, *, keep_current: bool = False, right: bool = False, left: bool = False
@@ -1286,6 +1362,9 @@ class MainWindow(QMainWindow):
         self._update_selection_counter()
 
     def _update_selection_counter(self) -> None:
+        if self._dropdown_mode and self.tabs.currentIndex() > 0:
+            self._selection_count.setText("")
+            return
         table = self.current_table()
         total = table.rowCount() if table is not None else 0
         selected = len(self.selected_task_ids()) if table is not None else 0
@@ -1301,13 +1380,17 @@ class MainWindow(QMainWindow):
         if dialog.exec() != ProjectDialog.DialogCode.Accepted:
             return
         try:
-            self.service.create_project(dialog.project_name)
+            project = self.service.create_project(dialog.project_name)
         except ServiceError as exc:
             logger.debug("Create project failed: %s", exc)
             QMessageBox.warning(self, "Ошибка", str(exc))
             return
         logger.debug("UI: project created %r", dialog.project_name)
         self.reload_projects()
+        if self._dropdown_mode and project.id is not None:
+            idx = self.project_combo.findData(project.id)
+            if idx >= 0:
+                self.project_combo.setCurrentIndex(idx)
 
     def add_directory(self) -> None:
         self.add_project()
@@ -1438,6 +1521,8 @@ class MainWindow(QMainWindow):
             dialog.priority,
         )
         self.reload_current_tab()
+        if self._dropdown_mode and task.id is not None:
+            self._open_task_tab(task.id)
 
     def import_from_source(self) -> None:
         if self.source_host is None:
@@ -1545,6 +1630,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", str(exc))
             return
         self.reload_current_tab()
+        if self._dropdown_mode and task.id is not None:
+            self._open_task_tab(task.id)
 
     def _bulk_import_from_source(
         self,
@@ -1631,7 +1718,7 @@ class MainWindow(QMainWindow):
 
     def _selected_source_task_ids(self) -> list[int]:
         ids: list[int] = []
-        for task_id in self.selected_task_ids():
+        for task_id in self._active_task_ids():
             try:
                 task = self.service.get_task(task_id)
             except ServiceError:
@@ -1734,7 +1821,7 @@ class MainWindow(QMainWindow):
             return
         try:
             reuse_folder = self._finalize_prepared_folder(project_id, dialog)
-            self.source_host.create_task_from_draft(
+            task = self.source_host.create_task_from_draft(
                 project_id=project_id,
                 module_id=module_id,
                 draft=draft,
@@ -1757,6 +1844,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", str(exc))
             return
         self.reload_current_tab()
+        if self._dropdown_mode and task.id is not None:
+            self._open_task_tab(task.id)
+
+    def _on_refresh_action(self) -> None:
+        if self._dropdown_mode and self._active_task_id() is not None:
+            self.refresh_selected_from_source()
+        else:
+            self.refresh_all_from_source()
 
     def refresh_selected_from_source(self) -> None:
         if self.source_host is None:
@@ -1945,6 +2040,8 @@ class MainWindow(QMainWindow):
         module_skips: list[str] = []
         dead_modules: set[str] = set()
         cancelled = False
+        skipped = 0
+        updated_ids: list[int] = []
         try:
             for index, task_id in enumerate(queue, start=1):
                 QApplication.processEvents()
@@ -1970,6 +2067,10 @@ class MainWindow(QMainWindow):
                 if self._bulk_refresh_cancel:
                     cancelled = True
                     break
+                if not self._confirm_overwrite_tab(task_id):
+                    skipped += 1
+                    self._bulk_refresh_progress.setValue(index)
+                    continue
                 try:
                     self.source_host.refresh_task_from_source(task_id)
                 except Exception as exc:
@@ -2004,11 +2105,14 @@ class MainWindow(QMainWindow):
                         else:
                             errors.append(f"{number}: файлы — {exc}")
                 updated += 1
+                updated_ids.append(task_id)
                 self._bulk_refresh_progress.setValue(index)
         finally:
             self._bulk_refresh_running = False
             self._bulk_refresh_cancel = False
             lines = [f"Обновлено: {updated}"]
+            if skipped:
+                lines.append(f"Пропущено (несохранённые изменения): {skipped}")
             if errors:
                 lines.append(f"Ошибки: {len(errors)}")
                 lines.extend(errors[:10])
@@ -2019,6 +2123,8 @@ class MainWindow(QMainWindow):
                 lines.append("Отменено")
             QMessageBox.information(self, "Обновить из источника", "\n".join(lines))
             self.reload_current_tab()
+            for task_id in updated_ids:
+                self._refresh_task_tab(task_id)
             self._bulk_refresh_panel.hide()
             self._sync_mode_actions()
             self._status_result(
@@ -2154,7 +2260,7 @@ class MainWindow(QMainWindow):
         self._refresh_task_tab(task_id)
 
     def _open_task_tab(self, task_id: int) -> None:
-        """Open (or focus) the read-only detail tab for a task in dropdown mode."""
+        """Open (or focus) the detail tab for a task in dropdown mode."""
         for i in range(1, self.tabs.count()):
             if self.tabs.tabBar().tabData(i) == task_id:
                 self.tabs.setCurrentIndex(i)
@@ -2170,10 +2276,12 @@ class MainWindow(QMainWindow):
             self.settings,
             save_field=self._save_non_modal_editor,
             open_task=self.open_task_by_number,
+            on_dirty_changed=lambda dirty: self._set_task_tab_dirty(task_id, dirty),
         )
-        index = self.tabs.addTab(widget, f"№{task.number}")
+        index = self.tabs.addTab(widget, self._task_tab_label(task))
         self.tabs.tabBar().setTabData(index, task_id)
         self.tabs.setCurrentIndex(index)
+        self._sync_mode_actions()
 
     def _open_selected_in_tabs(self) -> None:
         """Open a tab for every selected task (dropdown mode)."""
@@ -2197,18 +2305,104 @@ class MainWindow(QMainWindow):
                 self.settings,
                 save_field=self._save_non_modal_editor,
                 open_task=self.open_task_by_number,
+                on_dirty_changed=lambda dirty: self._set_task_tab_dirty(task_id, dirty),
             )
             self.tabs.removeTab(i)
             if old_widget is not None:
                 old_widget.deleteLater()
-            self.tabs.insertTab(i, widget, f"№{task.number}")
+            self.tabs.insertTab(i, widget, self._task_tab_label(task))
             self.tabs.tabBar().setTabData(i, task_id)
             if current:
                 self.tabs.setCurrentIndex(i)
             return
 
+    def _task_tab_label(self, task: Task) -> str:
+        label = f"№{task.number}"
+        project_id = task.project_id
+        if project_id is not None and project_id != self.current_project_id():
+            name = self._project_name(project_id)
+            if name:
+                label += f" · {name}"
+        return label
+
+    def _project_name(self, project_id: int) -> str:
+        project = next(
+            (p for p in self.service.list_projects() if p.id == project_id), None
+        )
+        return project.name if project is not None else ""
+
+    def _set_task_tab_dirty(self, task_id: int, dirty: bool) -> None:
+        index = self._find_task_tab_index(task_id)
+        if index < 0:
+            return
+        text = self.tabs.tabText(index)
+        base = text[:-2] if text.endswith(" *") else text
+        self.tabs.setTabText(index, base + (" *" if dirty else ""))
+
+    def _refresh_task_tab_labels(self) -> None:
+        """Recompute task tab titles after the current project changes."""
+        for i in range(1, self.tabs.count()):
+            data = self.tabs.tabBar().tabData(i)
+            if data is None:
+                continue
+            try:
+                task = self.service.get_task(int(data))
+            except ServiceError:
+                continue
+            dirty = self.tabs.tabText(i).endswith(" *")
+            self.tabs.setTabText(
+                i, self._task_tab_label(task) + (" *" if dirty else "")
+            )
+
+    def _find_task_tab_index(self, task_id: int) -> int:
+        for i in range(1, self.tabs.count()):
+            if self.tabs.tabBar().tabData(i) == task_id:
+                return i
+        return -1
+
+    def _close_task_tab_by_id(self, task_id: int, *, force: bool = False) -> None:
+        index = self._find_task_tab_index(task_id)
+        if index >= 0:
+            self._on_task_tab_close_requested(index, force=force)
+
+    def _ask_save_discard_or_cancel(self) -> str:
+        box = QMessageBox(self)
+        box.setWindowTitle("Несохранённые изменения")
+        box.setText("Сохранить изменения перед закрытием вкладки?")
+        save_btn = box.addButton("Сохранить", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton(
+            "Не сохранять", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_btn = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            return "save"
+        if clicked is discard_btn:
+            return "discard"
+        return "cancel"
+
+    def _confirm_overwrite_tab(self, task_id: int) -> bool:
+        index = self._find_task_tab_index(task_id)
+        if index < 0:
+            return True
+        widget = self.tabs.widget(index)
+        if not isinstance(widget, _TaskDetailTab) or not widget.is_dirty():
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Несохранённые изменения")
+        box.setText("В заявке есть несохранённые изменения. Обновление перезапишет их.")
+        cont_btn = box.addButton(
+            "Продолжить (отбросить)", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_btn = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is cont_btn
+
     def archive_selected_task(self) -> None:
-        task_ids = self.selected_task_ids()
+        task_ids = self._active_task_ids()
         if not task_ids:
             QMessageBox.information(self, "Уведомление", "Выберите заявку")
             return
@@ -2237,6 +2431,8 @@ class MainWindow(QMainWindow):
             "UI: tasks archived count=%s errors=%s", archived, len(errors)
         )
         self.reload_current_tab()
+        for task_id in task_ids:
+            self._close_task_tab_by_id(task_id, force=True)
         if errors:
             QMessageBox.warning(
                 self,
@@ -2251,7 +2447,7 @@ class MainWindow(QMainWindow):
             )
 
     def restore_selected_task(self) -> None:
-        task_ids = self.selected_task_ids()
+        task_ids = self._active_task_ids()
         if not task_ids:
             QMessageBox.information(self, "Уведомление", "Выберите заявку")
             return
@@ -2290,7 +2486,7 @@ class MainWindow(QMainWindow):
     def _set_hidden_on_selection(self, hidden: bool) -> None:
         if self._show_archive:
             return
-        task_ids = self.selected_task_ids()
+        task_ids = self._active_task_ids()
         if not task_ids:
             QMessageBox.information(self, "Уведомление", "Выберите заявку")
             return
@@ -2305,6 +2501,9 @@ class MainWindow(QMainWindow):
             except ServiceError as exc:
                 errors.append(f"{self._task_number_for_error(task_id)}: {exc}")
         self.reload_current_tab()
+        if hidden:
+            for task_id in task_ids:
+                self._close_task_tab_by_id(task_id, force=True)
         if errors:
             title = "Скрыть" if hidden else "Показать"
             QMessageBox.warning(
@@ -2335,7 +2534,7 @@ class MainWindow(QMainWindow):
                 "В режиме архива удаление недоступно — сначала верните заявку",
             )
             return
-        task_ids = self.selected_task_ids()
+        task_ids = self._active_task_ids()
         if not task_ids:
             QMessageBox.information(self, "Уведомление", "Выберите заявку")
             return
@@ -2360,6 +2559,8 @@ class MainWindow(QMainWindow):
                 errors.append(f"{self._task_number_for_error(task_id)}: {exc}")
         logger.debug("UI: tasks deleted count=%s errors=%s", deleted, len(errors))
         self.reload_current_tab()
+        for task_id in task_ids:
+            self._close_task_tab_by_id(task_id, force=True)
         if errors:
             QMessageBox.warning(
                 self,
@@ -2986,8 +3187,11 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, _index: int) -> None:
         if self._dropdown_mode:
+            self._update_selection_counter()
+            self._sync_mode_actions()
             return
         self.reload_current_tab()
+        self._sync_mode_actions()
 
     def _on_tab_moved(self, _from: int, _to: int) -> None:
         if self._dropdown_mode:
@@ -3276,10 +3480,26 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
+        if self._dropdown_mode and self._has_dirty_task_tab():
+            answer = QMessageBox.question(
+                self,
+                "Несохранённые изменения",
+                "Есть несохранённые изменения на вкладках. Выйти без сохранения?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         event.accept()
         app = QApplication.instance()
         if app is not None:
             app.quit()
+
+    def _has_dirty_task_tab(self) -> bool:
+        for i in range(1, self.tabs.count()):
+            widget = self.tabs.widget(i)
+            if isinstance(widget, _TaskDetailTab) and widget.is_dirty():
+                return True
+        return False
 
     def open_reminders(self) -> None:
         if self._reminders_window is None:
@@ -3595,9 +3815,11 @@ class _EmbeddedFieldEditor(QWidget):
         image_preview_width: int,
         open_task: Callable[[str], None] | None,
         on_save: Callable[[str], bool],
+        on_dirty_changed: Callable[[bool], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_save = on_save
+        self._on_dirty_changed = on_dirty_changed
         self._last_saved = markdown or ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 0)
@@ -3613,24 +3835,48 @@ class _EmbeddedFieldEditor(QWidget):
         self.save_btn = QPushButton("Сохранить")
         self.save_btn.setObjectName("primaryButton")
         self.save_btn.setEnabled(False)
+        self.revert_btn = QPushButton("Отменить изменения")
+        self.revert_btn.setEnabled(False)
         save_row = QHBoxLayout()
         save_row.addStretch()
+        save_row.addWidget(self.revert_btn)
         save_row.addWidget(self.save_btn)
         layout.addLayout(save_row)
         self.editor.text_edit.textChanged.connect(self._update_dirty)
         self.editor.source_edit.textChanged.connect(self._update_dirty)
         self.save_btn.clicked.connect(self._save)
+        self.revert_btn.clicked.connect(self._revert)
+        save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
+        save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        save_shortcut.activated.connect(self._save)
+        self._update_dirty()
+
+    def is_dirty(self) -> bool:
+        return self.editor.markdown != self._last_saved
 
     def _update_dirty(self, *_args) -> None:
-        self.save_btn.setEnabled(self.editor.markdown != self._last_saved)
+        dirty = self.is_dirty()
+        self.save_btn.setEnabled(dirty)
+        self.revert_btn.setEnabled(dirty)
+        if self._on_dirty_changed is not None:
+            self._on_dirty_changed(dirty)
 
-    def _save(self, *_args) -> None:
+    def save(self) -> bool:
         markdown = self.editor.markdown
         if markdown == self._last_saved:
-            return
+            return True
         if self._on_save(markdown):
             self._last_saved = markdown
             self._update_dirty()
+            return True
+        return False
+
+    def _save(self, *_args) -> None:
+        self.save()
+
+    def _revert(self, *_args) -> None:
+        self.editor.reset_to(self._last_saved)
+        self._update_dirty()
 
 
 class _TaskDetailTab(QWidget):
@@ -3643,6 +3889,7 @@ class _TaskDetailTab(QWidget):
         settings: Settings,
         save_field: Callable[[int, str, str], bool],
         open_task: Callable[[str], None] | None = None,
+        on_dirty_changed: Callable[[bool], None] | None = None,
     ) -> None:
         super().__init__()
         self._task = task
@@ -3650,6 +3897,8 @@ class _TaskDetailTab(QWidget):
         self._settings = settings
         self._save_field = save_field
         self._open_task = open_task
+        self._on_dirty_changed = on_dirty_changed
+        self._field_editors: list[_EmbeddedFieldEditor] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
@@ -3721,7 +3970,7 @@ class _TaskDetailTab(QWidget):
         task_id = self._task.id
         if task_id is None:
             return self._placeholder("Заявка не сохранена")
-        return _EmbeddedFieldEditor(
+        editor = _EmbeddedFieldEditor(
             self,
             markdown=text,
             ensure_images_dir=lambda: self._ensure_images_dir(task_id),
@@ -3729,7 +3978,24 @@ class _TaskDetailTab(QWidget):
             image_preview_width=self._settings.image_preview_width,
             open_task=self._open_task,
             on_save=lambda md: self._save_field(task_id, field, md),
+            on_dirty_changed=lambda _dirty: self._refresh_dirty(),
         )
+        self._field_editors.append(editor)
+        return editor
+
+    def is_dirty(self) -> bool:
+        return any(editor.is_dirty() for editor in self._field_editors)
+
+    def save_all(self) -> bool:
+        ok = True
+        for editor in self._field_editors:
+            if not editor.save():
+                ok = False
+        return ok
+
+    def _refresh_dirty(self) -> None:
+        if self._on_dirty_changed is not None:
+            self._on_dirty_changed(self.is_dirty())
 
     def _history_page(self) -> QWidget:
         task = self._task
