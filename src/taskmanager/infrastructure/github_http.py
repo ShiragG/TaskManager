@@ -52,7 +52,9 @@ def github_network_error_message(exc: BaseException) -> str:
 
 
 def github_urlopen(request: Request, *, timeout: float) -> Any:
-    return urllib.request.urlopen(
+    from taskmanager.infrastructure.abortable_http import open_abortable
+
+    return open_abortable(
         request, timeout=timeout, context=github_ssl_context()
     )
 

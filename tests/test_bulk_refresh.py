@@ -19,6 +19,10 @@ from taskmanager.ui.main_window import MainWindow
 pytest.importorskip("PySide6")
 
 
+def _close_main_window_quietly(window) -> None:
+    window._close_without_quit = True
+
+
 class _FakeHost:
     def __init__(self) -> None:
         self.refresh_ids: list[int] = []
@@ -80,7 +84,7 @@ def bulk_env(tmp_path: Path, qtbot):
     service = TaskService(repo, settings)
     host = _FakeHost()
     window = MainWindow(service, settings, store, source_host=host)
-    qtbot.addWidget(window)
+    qtbot.addWidget(window, before_close_func=_close_main_window_quietly)
     yield window, service, host
     repo.close()
 
@@ -230,25 +234,48 @@ def test_confirm_cancel_does_not_start(bulk_env, monkeypatch):
     assert window._bulk_refresh_panel.isHidden()
 
 
-def test_cancel_between_tasks_finishes_current(bulk_env, monkeypatch):
+def test_cancel_aborts_the_current_request(bulk_env, monkeypatch):
+    import time
+
+    from PySide6.QtCore import QTimer
+
+    from taskmanager.services.source_protocol import SourceCancelled
+
     window, service, host = bulk_env
     project = service.create_project("P")
     first = _sourced_task(service, project.id, "1")
     second = _sourced_task(service, project.id, "2")
     window.reload_projects()
+    host.aborted = False
+
+    def abort() -> None:
+        host.aborted = True
+
+    host.abort = abort
 
     def on_refresh(_task_id: int) -> None:
-        assert not window.act_refresh_all_source.isEnabled()
-        assert not window.act_import_source.isEnabled()
-        assert not window._bulk_refresh_panel.isHidden()
-        window._bulk_refresh_cancel_btn.click()
+        while not host.aborted:
+            time.sleep(0.01)
+        raise SourceCancelled("отменено")
 
     host.on_refresh = on_refresh
+
+    def poke() -> None:
+        if host.aborted:
+            return
+        if not window._bulk_refresh_panel.isHidden():
+            assert not window.act_refresh_all_source.isEnabled()
+            window._bulk_refresh_cancel_btn.click()
+            return
+        QTimer.singleShot(20, poke)
+
+    QTimer.singleShot(20, poke)
     _accept_confirm(monkeypatch, download=True)
     texts = _capture_info(monkeypatch)
     window.refresh_all_from_source()
-    assert host.refresh_ids == [first.id]
-    assert host.download_ids == [first.id]
+    assert host.refresh_ids == []
+    assert host.download_ids == []
+    assert first.id not in host.refresh_ids
     assert second.id not in host.refresh_ids
     assert "Отменено" in texts[-1]
     assert window._bulk_refresh_panel.isHidden()

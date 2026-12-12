@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 import logging
 import os
 from collections.abc import Callable
@@ -37,6 +36,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QMenu,
@@ -71,17 +71,19 @@ from taskmanager.domain import (
     priority_color_hex,
     truncate_plain,
 )
-from taskmanager.domain.markdown_body import (
-    preview_html,
-    render_history_html,
-)
+from taskmanager.domain.markdown_body import preview_html
 from taskmanager.infrastructure.filesystem import (
     existing_source_file_names,
     source_files_dir,
-    source_files_present,
 )
 from taskmanager.infrastructure.logging_setup import setup_logging
-from taskmanager.infrastructure.platform_open import PlatformOpenError, open_target
+from taskmanager.infrastructure.platform_open import (
+    NoDefaultProgramError,
+    PlatformOpenError,
+    open_file,
+    open_target,
+    open_with_program,
+)
 from taskmanager.services.excel_export import ExcelExportError, export_tasks_to_excel
 from taskmanager.services.hotkeys import normalize_hotkeys
 from taskmanager.services.settings_service import (
@@ -120,6 +122,7 @@ from taskmanager.ui.dialogs import (
     ProjectDialog,
     SWATCH_SIZE,
     TaskDialog,
+    history_browser_page,
 )
 from taskmanager.ui.markdown_editor import MarkdownEditDialog, MarkdownEditor
 from taskmanager.infrastructure.event_sounds import event_ping_path
@@ -351,6 +354,12 @@ class MainWindow(QMainWindow):
         self._notify_queue: list[tuple] = []
         self._notify_over_editor = False
         self._dropdown_mode = False
+        # Test harness sets this before it closes the window: no modal prompt,
+        # and no QApplication.quit() of the shared test application.
+        self._close_without_quit = False
+        self._source_io_depth = 0
+        self._shutdown_requested = False
+        self._quit_after_io = False
         self._project_table: QTableWidget | None = None
         self._task_tab_close_connected = False
         self._non_modal_editors: dict[tuple[int, str], MarkdownEditDialog] = {}
@@ -849,21 +858,23 @@ class MainWindow(QMainWindow):
         self._fill_project_table()
         self._refresh_task_tab_labels()
 
-    def _on_task_tab_close_requested(self, index: int, *, force: bool = False) -> None:
+    def _on_task_tab_close_requested(self, index: int, *, force: bool = False) -> bool:
+        """Close one task tab. False when the user cancels, so a batch stops."""
         if index <= 0:
-            return
+            return True
         widget = self.tabs.widget(index)
         if not force and isinstance(widget, _TaskDetailTab) and widget.is_dirty():
             answer = self._ask_save_discard_or_cancel()
             if answer == "save":
                 if not widget.save_all():
-                    return
+                    return True
             elif answer == "cancel":
-                return
+                return False
         self.tabs.removeTab(index)
         if widget is not None:
             widget.deleteLater()
         self._sync_mode_actions()
+        return True
 
     def _close_task_tabs(
         self, *, keep_current: bool = False, right: bool = False, left: bool = False
@@ -877,7 +888,8 @@ class MainWindow(QMainWindow):
                 continue
             if keep_current and index == current:
                 continue
-            self._on_task_tab_close_requested(index)
+            if not self._on_task_tab_close_requested(index):
+                return
 
     def _fill_project_table(self) -> None:
         if not self._dropdown_mode or self._project_table is None:
@@ -1176,6 +1188,8 @@ class MainWindow(QMainWindow):
 
     def _on_table_double_clicked(self, index: QModelIndex) -> None:
         if not index.isValid():
+            return
+        if self._show_archive and not self._dropdown_mode:
             return
         if self._dropdown_mode:
             task_id = self._require_single_task_id()
@@ -1590,6 +1604,8 @@ class MainWindow(QMainWindow):
             draft.external_id,
             dialog.number,
         )
+        from taskmanager.services.source_protocol import SourceCancelled, SourceModuleError
+
         try:
             reuse_folder = self._finalize_prepared_folder(project_id, dialog)
             task = self.source_host.create_task_from_draft(
@@ -1604,17 +1620,21 @@ class MainWindow(QMainWindow):
                 comment=dialog.comment,
                 date_end=dialog.date_end,
                 hidden=dialog.hidden,
-                description_html=dialog.description,
+                description=dialog.description,
                 priority=dialog.priority,
                 number=dialog.number,
                 links=dialog.links,
             )
             if picker.download_files:
                 try:
-                    self.source_host.download_task_files(
-                        task.id,  # type: ignore[arg-type]
-                        create_folder_if_missing=True,
+                    self._run_source(
+                        lambda tid=task.id: self.source_host.download_task_files(  # type: ignore[union-attr]
+                            tid,
+                            create_folder_if_missing=True,
+                        )
                     )
+                except SourceCancelled:
+                    pass
                 except Exception as exc:
                     logger.warning("Download after import: %s", exc)
                     QMessageBox.warning(
@@ -1623,8 +1643,6 @@ class MainWindow(QMainWindow):
                         f"Заявка создана, но файлы не скачались:\n{exc}",
                     )
         except Exception as exc:
-            from taskmanager.services.source_protocol import SourceModuleError
-
             if not isinstance(exc, (ServiceError, SourceModuleError)):
                 logger.exception("Import create failed")
             QMessageBox.warning(self, "Ошибка", str(exc))
@@ -1641,7 +1659,7 @@ class MainWindow(QMainWindow):
         external_ids: list[str],
     ) -> None:
         """Create Tasks from snapshots without TaskDialog; keep picker open."""
-        from taskmanager.services.source_protocol import SourceModuleError
+        from taskmanager.services.source_protocol import SourceCancelled, SourceModuleError
 
         if self.source_host is None:
             return
@@ -1660,8 +1678,15 @@ class MainWindow(QMainWindow):
                 self._status_progress(
                     f"Импорт: {index - 1} из {total} — {external_id}"
                 )
+                if picker.cancel_requested():
+                    break
                 try:
-                    draft = self.source_host.get_item(module_id, external_id)
+                    draft = self._run_source(
+                        lambda eid=external_id: self.source_host.get_item(
+                            module_id, eid
+                        ),
+                        extra_cancel=picker.cancel_requested,
+                    )
                     task = self.source_host.create_task_from_draft(
                         project_id=project_id,
                         module_id=module_id,
@@ -1671,18 +1696,27 @@ class MainWindow(QMainWindow):
                         by_template=False,
                         download_files=False,
                     )
+                    if picker.cancel_requested() or self._shutdown_requested:
+                        break
                     if download:
                         try:
-                            self.source_host.download_task_files(
-                                task.id,  # type: ignore[arg-type]
-                                create_folder_if_missing=True,
+                            self._run_source(
+                                lambda tid=task.id: self.source_host.download_task_files(  # type: ignore[union-attr]
+                                    tid,
+                                    create_folder_if_missing=True,
+                                ),
+                                extra_cancel=picker.cancel_requested,
                             )
+                        except SourceCancelled:
+                            break
                         except Exception as exc:
                             logger.warning(
                                 "Download after bulk import %s: %s", external_id, exc
                             )
                             errors.append(f"{external_id}: файлы — {exc}")
                     created += 1
+                except SourceCancelled:
+                    break
                 except ServiceError as exc:
                     msg = str(exc)
                     if "уже импортирован" in msg.lower():
@@ -1774,14 +1808,18 @@ class MainWindow(QMainWindow):
     def _open_source_item_by_number(self, number: str) -> None:
         if self.source_host is None:
             return
-        from taskmanager.services.source_protocol import SourceModuleError
+        from taskmanager.services.source_protocol import SourceCancelled, SourceModuleError
 
         for loaded in self.source_host.enabled_modules():
             module_id = loaded.config.module_id
             if not module_id:
                 continue
             try:
-                draft = self.source_host.get_item(module_id, number)
+                draft = self._run_source(
+                    lambda mid=module_id: self.source_host.get_item(mid, number)
+                )
+            except SourceCancelled:
+                return
             except SourceModuleError:
                 continue
             self._preview_source_item(module_id, draft)
@@ -1833,7 +1871,7 @@ class MainWindow(QMainWindow):
                 comment=dialog.comment,
                 date_end=dialog.date_end,
                 hidden=dialog.hidden,
-                description_html=dialog.description,
+                description=dialog.description,
                 priority=dialog.priority,
                 number=dialog.number,
                 links=dialog.links,
@@ -1891,6 +1929,8 @@ class MainWindow(QMainWindow):
         self._run_bulk_refresh(queue, download=dialog.download_files)
 
     def download_selected_source_files(self) -> None:
+        from taskmanager.services.source_protocol import SourceCancelled
+
         if self.source_host is None:
             return
         task_ids = self._selected_source_task_ids()
@@ -1906,9 +1946,13 @@ class MainWindow(QMainWindow):
             task_count += 1
             logger.debug("UI: download source files task_id=%s", task_id)
             try:
-                saved = self.source_host.download_task_files(
-                    task_id, create_folder_if_missing=True
+                saved = self._run_source(
+                    lambda tid=task_id: self.source_host.download_task_files(
+                        tid, create_folder_if_missing=True
+                    )
                 )
+            except SourceCancelled:
+                return
             except Exception as exc:
                 logger.warning("Download source files failed: %s", exc)
                 number = "#" + str(task_id)
@@ -2013,14 +2057,19 @@ class MainWindow(QMainWindow):
 
     def _cancel_bulk_refresh(self) -> None:
         self._bulk_refresh_cancel = True
+        self._abort_source()
 
     def _module_catalog_dead(self, module_id: str) -> bool:
         if self.source_host is None or not module_id:
             return False
-        self.source_host.refresh_catalogs(module_ids=[module_id])
+        self._run_source(
+            lambda: self.source_host.refresh_catalogs(module_ids=[module_id])
+        )
         return bool(self.source_host.catalog_error(module_id))
 
     def _run_bulk_refresh(self, queue: list[int], *, download: bool) -> None:
+        from taskmanager.services.source_protocol import SourceCancelled
+
         if self.source_host is None or self._bulk_refresh_running:
             return
         total = len(queue)
@@ -2072,7 +2121,14 @@ class MainWindow(QMainWindow):
                     self._bulk_refresh_progress.setValue(index)
                     continue
                 try:
-                    self.source_host.refresh_task_from_source(task_id)
+                    self._run_source(
+                        lambda tid=task_id: self.source_host.refresh_task_from_source(
+                            tid
+                        )
+                    )
+                except SourceCancelled:
+                    cancelled = True
+                    break
                 except Exception as exc:
                     logger.warning("Bulk refresh failed task_id=%s: %s", task_id, exc)
                     if self._module_catalog_dead(module_id):
@@ -2086,11 +2142,19 @@ class MainWindow(QMainWindow):
                         errors.append(f"{number}: {exc}")
                     self._bulk_refresh_progress.setValue(index)
                     continue
+                if self._bulk_refresh_cancel or self._shutdown_requested:
+                    cancelled = True
+                    break
                 if download:
                     try:
-                        self.source_host.download_task_files(
-                            task_id, create_folder_if_missing=True
+                        self._run_source(
+                            lambda tid=task_id: self.source_host.download_task_files(
+                                tid, create_folder_if_missing=True
+                            )
                         )
+                    except SourceCancelled:
+                        cancelled = True
+                        break
                     except Exception as exc:
                         logger.warning(
                             "Bulk download failed task_id=%s: %s", task_id, exc
@@ -2108,6 +2172,7 @@ class MainWindow(QMainWindow):
                 updated_ids.append(task_id)
                 self._bulk_refresh_progress.setValue(index)
         finally:
+            shutting_down = self._shutdown_requested
             self._bulk_refresh_running = False
             self._bulk_refresh_cancel = False
             lines = [f"Обновлено: {updated}"]
@@ -2121,12 +2186,14 @@ class MainWindow(QMainWindow):
             lines.extend(module_skips)
             if cancelled:
                 lines.append("Отменено")
+            self._bulk_refresh_panel.hide()
+            self._sync_mode_actions()
+            if shutting_down:
+                return
             QMessageBox.information(self, "Обновить из источника", "\n".join(lines))
             self.reload_current_tab()
             for task_id in updated_ids:
                 self._refresh_task_tab(task_id)
-            self._bulk_refresh_panel.hide()
-            self._sync_mode_actions()
             self._status_result(
                 f"Обновление завершено: обновлено {updated}"
                 + (f", ошибок {len(errors)}" if errors else "")
@@ -2277,6 +2344,9 @@ class MainWindow(QMainWindow):
             save_field=self._save_non_modal_editor,
             open_task=self.open_task_by_number,
             on_dirty_changed=lambda dirty: self._set_task_tab_dirty(task_id, dirty),
+            open_link=self._open_link,
+            on_events_changed=self._reload_open_reminders,
+            on_number_copied=lambda: self._status_result("Номер скопирован"),
         )
         index = self.tabs.addTab(widget, self._task_tab_label(task))
         self.tabs.tabBar().setTabData(index, task_id)
@@ -2306,6 +2376,9 @@ class MainWindow(QMainWindow):
                 save_field=self._save_non_modal_editor,
                 open_task=self.open_task_by_number,
                 on_dirty_changed=lambda dirty: self._set_task_tab_dirty(task_id, dirty),
+                open_link=self._open_link,
+                on_events_changed=self._reload_open_reminders,
+                on_number_copied=lambda: self._status_result("Номер скопирован"),
             )
             self.tabs.removeTab(i)
             if old_widget is not None:
@@ -2749,14 +2822,17 @@ class MainWindow(QMainWindow):
         self._update_busy = True
         self._update_quiet = quiet
         self._show_update_checking_ui("Проверка обновлений модулей…")
+        host = self._update_host()
+        host._update_cancel_btn.show()
+        host._update_cancel_btn.setEnabled(True)
         thread = QThread(self)
         worker = ModuleUpdateCheckWorker(modules)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.succeeded.connect(self._on_module_update_check_succeeded)
         worker.failed.connect(self._on_module_update_check_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
+        self._quit_with_worker(thread, worker.succeeded, worker.failed, worker.cancelled)
+        worker.cancelled.connect(self._on_module_update_cancelled)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
@@ -2810,7 +2886,8 @@ class MainWindow(QMainWindow):
         host = self._update_host()
         host._update_panel.show()
         host._update_restart_btn.hide()
-        host._update_cancel_btn.hide()
+        host._update_cancel_btn.show()
+        host._update_cancel_btn.setEnabled(True)
         host._update_progress.show()
         host._update_progress.setRange(0, 0)
         host._update_label.setText("Загрузка модулей…")
@@ -2822,14 +2899,21 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self._on_module_update_progress)
         worker.succeeded.connect(self._on_module_update_download_succeeded)
         worker.failed.connect(self._on_module_update_download_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
+        self._quit_with_worker(thread, worker.succeeded, worker.failed, worker.cancelled)
+        worker.cancelled.connect(self._on_module_update_cancelled)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
         self._update_thread = thread
         self._update_worker = worker
         thread.start()
+
+    def _on_module_update_cancelled(self) -> None:
+        self._update_busy = False
+        self._hide_update_panel()
+        self._update_quiet = False
+        if not self._shutdown_requested:
+            self._status_result("Загрузка отменена")
 
     def _on_module_update_progress(self, label: str, index: int, total: int) -> None:
         host = self._update_host()
@@ -2911,8 +2995,7 @@ class MainWindow(QMainWindow):
         thread.started.connect(worker.run)
         worker.succeeded.connect(self._on_update_check_succeeded)
         worker.failed.connect(self._on_update_check_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
+        self._quit_with_worker(thread, worker.succeeded, worker.failed)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
@@ -3018,9 +3101,9 @@ class MainWindow(QMainWindow):
         worker.succeeded.connect(self._on_update_download_succeeded)
         worker.failed.connect(self._on_update_download_failed)
         worker.cancelled.connect(self._on_update_download_cancelled)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.cancelled.connect(thread.quit)
+        self._quit_with_worker(
+            thread, worker.succeeded, worker.failed, worker.cancelled
+        )
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
@@ -3128,11 +3211,68 @@ class MainWindow(QMainWindow):
         self._status_result("Загрузка отменена")
 
     def _cancel_update_download(self) -> None:
-        if self._download_worker is not None:
-            host = self._update_host()
+        host = self._update_host()
+        worker = self._download_worker or self._update_worker
+        if worker is not None and hasattr(worker, "request_cancel"):
             host._update_cancel_btn.setEnabled(False)
             host._update_label.setText("Отмена…")
-            self._download_worker.request_cancel()
+            worker.request_cancel()
+
+    def _quit_with_worker(self, thread: QThread, *signals) -> None:
+        """Stop the thread from the worker thread so close can wait without a deadlock."""
+        for signal in signals:
+            signal.connect(thread.quit, Qt.ConnectionType.DirectConnection)
+
+    def _abort_update_worker(self) -> None:
+        worker = self._download_worker or self._update_worker
+        if worker is not None and hasattr(worker, "request_cancel"):
+            worker.request_cancel()
+
+    def _wait_update_thread(self) -> bool:
+        """True when no update thread is still inside a request."""
+        thread = self._update_thread
+        if thread is None or not thread.isRunning():
+            return True
+        self._abort_update_worker()
+        return bool(thread.wait(20000))
+
+    def _abort_source(self) -> None:
+        host = self.source_host
+        if host is None:
+            return
+        abort = getattr(host, "abort", None)
+        if callable(abort):
+            abort()
+
+    def _run_source(self, fn, *, extra_cancel=None):
+        from taskmanager.services.interruptible import run_interruptible
+
+        def cancelled() -> bool:
+            if self._shutdown_requested or self._bulk_refresh_cancel:
+                return True
+            return bool(extra_cancel is not None and extra_cancel())
+
+        self._source_io_depth += 1
+        try:
+            return run_interruptible(
+                fn,
+                abort=self._abort_source,
+                cancelled=cancelled,
+                pump=QApplication.processEvents,
+            )
+        finally:
+            self._source_io_depth -= 1
+            if self._source_io_depth == 0 and self._quit_after_io:
+                QTimer.singleShot(0, self._quit_from_idle)
+
+    def _quit_from_idle(self) -> None:
+        if not self._quit_after_io or self._source_io_depth > 0:
+            return
+        if not self._wait_update_thread():
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _show_update_checking_ui(self, message: str) -> None:
         if self._update_quiet:
@@ -3213,17 +3353,23 @@ class MainWindow(QMainWindow):
         if index < 0:
             return
         self.tabs.setCurrentIndex(index)
+        menu = self._tab_context_menu(index)
+        menu.exec(tab_bar.mapToGlobal(pos))
+
+    def _tab_context_menu(self, index: int) -> QMenu:
         menu = QMenu(self)
         if self._dropdown_mode:
             if index == 0:
                 menu.addAction("Изменить", self.rename_current_project)
                 menu.addAction("Открыть папку", self.open_current_project_folder)
                 menu.addAction("Удалить", self.delete_current_project)
+                menu.addAction("Закрыть все", lambda: self._close_task_tabs())
             else:
                 menu.addAction(
                     "Закрыть вкладку",
                     lambda idx=index: self._on_task_tab_close_requested(idx),
                 )
+                menu.addAction("Закрыть все", lambda: self._close_task_tabs())
                 menu.addAction(
                     "Закрыть все, кроме текущей",
                     lambda: self._close_task_tabs(keep_current=True),
@@ -3240,7 +3386,7 @@ class MainWindow(QMainWindow):
             menu.addAction("Изменить", self.rename_current_project)
             menu.addAction("Открыть папку", self.open_current_project_folder)
             menu.addAction("Удалить", self.delete_current_project)
-        menu.exec(tab_bar.mapToGlobal(pos))
+        return menu
 
     def _ensure_context_row_selected(self, table: QTableWidget, index) -> None:
         """Select the clicked row only if it is not already in the selection."""
@@ -3480,7 +3626,10 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
-        if self._dropdown_mode and self._has_dirty_task_tab():
+        if self._close_without_quit:
+            event.accept()
+            return
+        if not self._shutdown_requested and self._dropdown_mode and self._has_dirty_task_tab():
             answer = QMessageBox.question(
                 self,
                 "Несохранённые изменения",
@@ -3489,6 +3638,17 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._shutdown_requested = True
+        self._quit_after_io = True
+        self._bulk_refresh_cancel = True
+        self._abort_source()
+        self._abort_update_worker()
+        if self._source_io_depth > 0:
+            event.ignore()
+            return
+        if not self._wait_update_thread():
+            event.ignore()
+            return
         event.accept()
         app = QApplication.instance()
         if app is not None:
@@ -3530,6 +3690,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", str(exc))
             return
         self.reload_current_tab()
+        if self._reminders_window is not None:
+            self._reminders_window.reload()
+
+    def _reload_open_reminders(self) -> None:
         if self._reminders_window is not None:
             self._reminders_window.reload()
 
@@ -3802,6 +3966,67 @@ class _SourceItemPreviewDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class _TaskNumberLabel(QLabel):
+    """Header number: a short click copies it; a drag selects text."""
+
+    def __init__(self, number: str, on_copy: Callable[[], None], parent=None) -> None:
+        super().__init__(f"№{number}", parent)
+        self._number = number
+        self._on_copy = on_copy
+        self.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.setCursor(Qt.CursorShape.IBeamCursor)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        had_selection = self.hasSelectedText()
+        super().mouseReleaseEvent(event)
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if had_selection or self.hasSelectedText():
+            return
+        QApplication.clipboard().setText(self._number)
+        self._on_copy()
+
+
+def _ask_link_pair(parent: QWidget) -> tuple[str, str] | None:
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Ссылка")
+    layout = QVBoxLayout(dialog)
+    form = QFormLayout()
+    name_edit = QLineEdit()
+    target_edit = QLineEdit()
+    form.addRow("Имя", name_edit)
+    form.addRow("URL / путь", target_edit)
+    layout.addLayout(form)
+    buttons = QDialogButtonBox(
+        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+    )
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    name = name_edit.text().strip()
+    target = target_edit.text().strip()
+    if not name or not target:
+        QMessageBox.warning(parent, "Ошибка", "Укажите имя и URL / путь")
+        return None
+    return name, target
+
+
+def _source_file_names(files_dir: Path | None) -> list[str]:
+    if files_dir is None:
+        return []
+    return sorted(
+        name
+        for name in existing_source_file_names(files_dir)
+        if not name.startswith(".") and (files_dir / name).is_file()
+    )
+
+
 class _EmbeddedFieldEditor(QWidget):
     """MarkdownEditor with a «Сохранить» button, embedded in the task tab."""
 
@@ -3820,7 +4045,6 @@ class _EmbeddedFieldEditor(QWidget):
         super().__init__(parent)
         self._on_save = on_save
         self._on_dirty_changed = on_dirty_changed
-        self._last_saved = markdown or ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 0)
         self.editor = MarkdownEditor(
@@ -3832,6 +4056,7 @@ class _EmbeddedFieldEditor(QWidget):
             open_task=open_task,
         )
         layout.addWidget(self.editor, 1)
+        self._last_saved = self.editor.markdown
         self.save_btn = QPushButton("Сохранить")
         self.save_btn.setObjectName("primaryButton")
         self.save_btn.setEnabled(False)
@@ -3890,6 +4115,9 @@ class _TaskDetailTab(QWidget):
         save_field: Callable[[int, str, str], bool],
         open_task: Callable[[str], None] | None = None,
         on_dirty_changed: Callable[[bool], None] | None = None,
+        open_link: Callable[[str], None] | None = None,
+        on_events_changed: Callable[[], None] | None = None,
+        on_number_copied: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._task = task
@@ -3898,15 +4126,19 @@ class _TaskDetailTab(QWidget):
         self._save_field = save_field
         self._open_task = open_task
         self._on_dirty_changed = on_dirty_changed
+        self._open_link = open_link
+        self._on_events_changed = on_events_changed
+        self._on_number_copied = on_number_copied
+        self._read_only = task.is_archived
         self._field_editors: list[_EmbeddedFieldEditor] = []
+        self._links_list: QListWidget | None = None
+        self._events_list: QListWidget | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
 
         header = QHBoxLayout()
-        title = QLabel(f"№{task.number}")
-        title.setStyleSheet("font-size: 16px; font-weight: 600;")
-        header.addWidget(title)
+        header.addWidget(_TaskNumberLabel(task.number, self._copy_number))
         meta_parts: list[str] = []
         status = task.display_status.strip()
         if status:
@@ -3932,17 +4164,27 @@ class _TaskDetailTab(QWidget):
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
         tabs.addTab(
-            self._editable_field_page("description", task.description, images_dir),
+            self._field_page(
+                "description",
+                task.description,
+                images_dir,
+                editable=not self._read_only and not task.has_source,
+            ),
             "Описание",
         )
         tabs.addTab(
-            self._editable_field_page("comment", task.comment, images_dir),
+            self._field_page(
+                "comment",
+                task.comment,
+                images_dir,
+                editable=not self._read_only,
+            ),
             "Комментарий",
         )
         tabs.addTab(self._history_page(), "История")
-        tabs.addTab(self._events_page(), "События")
         tabs.addTab(self._links_page(), "Ссылки")
         tabs.addTab(self._files_page(), "Файлы")
+        tabs.addTab(self._events_page(), "События")
         outer.addWidget(tabs, 1)
 
     @staticmethod
@@ -3963,6 +4205,33 @@ class _TaskDetailTab(QWidget):
         images = self._service.open_task_folder(task_id) / IMAGES_DIR_NAME
         images.mkdir(parents=True, exist_ok=True)
         return images
+
+    def _copy_number(self) -> None:
+        if self._on_number_copied is not None:
+            self._on_number_copied()
+
+    def _readonly_markdown_page(self, text: str, images_dir: Path | None) -> QWidget:
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(False)
+        browser.setOpenLinks(False)
+        browser.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        browser.setHtml(preview_html(text or "", images_dir=images_dir))
+        return browser
+
+    def _field_page(
+        self,
+        field: str,
+        text: str,
+        images_dir: Path | None,
+        *,
+        editable: bool,
+    ) -> QWidget:
+        if not editable:
+            return self._readonly_markdown_page(text, images_dir)
+        return self._editable_field_page(field, text, images_dir)
 
     def _editable_field_page(
         self, field: str, text: str, images_dir: Path | None
@@ -3997,6 +4266,15 @@ class _TaskDetailTab(QWidget):
         if self._on_dirty_changed is not None:
             self._on_dirty_changed(self.is_dirty())
 
+    def _history_files_dir(self) -> Path | None:
+        task = self._task
+        if task.id is None or not task.has_folder:
+            return None
+        try:
+            return source_files_dir(self._service.task_folder_path(task.id))
+        except ServiceError:
+            return None
+
     def _history_page(self) -> QWidget:
         task = self._task
         if not task.has_source:
@@ -4005,52 +4283,224 @@ class _TaskDetailTab(QWidget):
             )
         if task.id is None:
             return self._placeholder("История пуста")
-        rendered = render_history_html(self._service.repo.list_history(task.id))
-        if not rendered:
+        page = history_browser_page(
+            self._service.repo.list_history(task.id),
+            files_dir=self._history_files_dir(),
+        )
+        if page is None:
             return self._placeholder("История пуста. Обновите заявку из источника.")
-        browser = QTextBrowser()
-        browser.setOpenExternalLinks(True)
-        browser.setOpenLinks(True)
-        browser.setHtml(rendered)
-        return browser
+        return page
 
     def _events_page(self) -> QWidget:
-        task = self._task
-        series_list = (
-            self._service.list_reminders(task.id) if task.id is not None else []
-        )
-        if not series_list:
+        if self._read_only:
             return self._placeholder("Нет событий")
-        widget = QListWidget()
-        widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        for series in series_list:
-            widget.addItem(format_reminder_series(series))
-        return widget
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        self._events_list = QListWidget()
+        self._events_list.itemDoubleClicked.connect(self._edit_event_item)
+        layout.addWidget(self._events_list, 1)
+        row = QHBoxLayout()
+        create_btn = QPushButton("Создать")
+        delete_btn = QPushButton("Удалить событие")
+        for button in (create_btn, delete_btn):
+            button.setObjectName("secondaryButton")
+        create_btn.clicked.connect(self._create_event)
+        delete_btn.clicked.connect(self._delete_event)
+        row.addWidget(create_btn)
+        row.addWidget(delete_btn)
+        row.addStretch()
+        layout.addLayout(row)
+        self._reload_events_list()
+        return page
+
+    def _reload_events_list(self) -> None:
+        widget = self._events_list
+        if widget is None:
+            return
+        widget.clear()
+        task_id = self._task.id
+        if task_id is None:
+            return
+        for series in self._service.list_reminders(task_id):
+            item = QListWidgetItem(format_reminder_series(series))
+            item.setData(Qt.ItemDataRole.UserRole, series.id)
+            widget.addItem(item)
+
+    def _create_event(self) -> None:
+        if self._task.id is None:
+            return
+        dialog = ReminderEditDialog(self._service, self, task=self._task)
+        if dialog.exec() != ReminderEditDialog.DialogCode.Accepted:
+            return
+        try:
+            dialog.save_to_service()
+        except ServiceError as exc:
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        self._reload_events_list()
+        if self._on_events_changed is not None:
+            self._on_events_changed()
+
+    def _edit_event_item(self, item: QListWidgetItem) -> None:
+        rid = item.data(Qt.ItemDataRole.UserRole)
+        if rid is None:
+            return
+        try:
+            series = self._service.get_reminder(int(rid))
+        except ServiceError as exc:
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        dialog = ReminderEditDialog(
+            self._service, self, task=self._task, series=series
+        )
+        if dialog.exec() != ReminderEditDialog.DialogCode.Accepted:
+            return
+        try:
+            updated = dialog.save_to_service()
+        except ServiceError as exc:
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        if updated.task_id != self._task.id:
+            self._reload_events_list()
+        else:
+            item.setText(format_reminder_series(updated))
+            item.setData(Qt.ItemDataRole.UserRole, updated.id)
+        if self._on_events_changed is not None:
+            self._on_events_changed()
+
+    def _delete_event(self) -> None:
+        widget = self._events_list
+        item = widget.currentItem() if widget is not None else None
+        rid = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if rid is None:
+            QMessageBox.information(self, "События", "Выберите событие")
+            return
+        answer = QMessageBox.question(self, "Удаление", "Удалить событие?")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._service.delete_reminder(int(rid))
+        except ServiceError as exc:
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        self._reload_events_list()
+        if self._on_events_changed is not None:
+            self._on_events_changed()
 
     def _links_page(self) -> QWidget:
-        task = self._task
-        if not task.links:
+        if self._read_only and not self._task.links:
             return self._placeholder("Нет ссылок")
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 4, 0, 0)
-        for link in task.links:
+        self._links_list = QListWidget()
+        self._links_list.itemDoubleClicked.connect(self._open_link_item)
+        layout.addWidget(self._links_list, 1)
+        self._fill_links_list()
+        if not self._read_only:
             row = QHBoxLayout()
-            name = QLabel(html.escape(link.name))
-            name.setStyleSheet("color: #64748b;")
-            row.addWidget(name)
-            target = QLabel(
-                f'<a href="{html.escape(link.target, quote=True)}">'
-                f"{html.escape(link.target)}</a>"
-            )
-            target.setOpenExternalLinks(True)
-            target.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextBrowserInteraction
-            )
-            row.addWidget(target, 1)
+            add_btn = QPushButton("Добавить")
+            rename_btn = QPushButton("Переименовать")
+            delete_btn = QPushButton("Удалить")
+            for button in (add_btn, rename_btn, delete_btn):
+                button.setObjectName("secondaryButton")
+            add_btn.clicked.connect(self._add_link)
+            rename_btn.clicked.connect(self._rename_link)
+            delete_btn.clicked.connect(self._delete_link)
+            row.addWidget(add_btn)
+            row.addWidget(rename_btn)
+            row.addWidget(delete_btn)
+            row.addStretch()
             layout.addLayout(row)
-        layout.addStretch()
         return page
+
+    def _fill_links_list(self) -> None:
+        widget = self._links_list
+        if widget is None:
+            return
+        widget.clear()
+        for link in self._task.links:
+            item = QListWidgetItem(f"{link.name} — {link.target}")
+            item.setData(Qt.ItemDataRole.UserRole, (link.name, link.target))
+            widget.addItem(item)
+
+    def _open_link_item(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data or self._open_link is None:
+            return
+        _name, target = data
+        self._open_link(target)
+
+    def _link_pairs(self) -> list[tuple[str, str]]:
+        widget = self._links_list
+        if widget is None:
+            return [(link.name, link.target) for link in self._task.links]
+        pairs: list[tuple[str, str]] = []
+        for row in range(widget.count()):
+            item = widget.item(row)
+            data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if data:
+                pairs.append((data[0], data[1]))
+        return pairs
+
+    def _persist_links(self, pairs: list[tuple[str, str]]) -> None:
+        task_id = self._task.id
+        if task_id is None:
+            return
+        try:
+            self._task = self._service.update_task(
+                task_id, UpdateTaskRequest(links=pairs)
+            )
+        except ServiceError as exc:
+            QMessageBox.warning(self, "Ошибка", str(exc))
+            return
+        self._fill_links_list()
+
+    def _add_link(self) -> None:
+        pair = _ask_link_pair(self)
+        if pair is None:
+            return
+        self._persist_links([*self._link_pairs(), pair])
+
+    def _rename_link(self) -> None:
+        widget = self._links_list
+        item = widget.currentItem() if widget is not None else None
+        if item is None:
+            QMessageBox.information(self, "Ссылки", "Выберите ссылку")
+            return
+        name, _target = item.data(Qt.ItemDataRole.UserRole)
+        new_name, ok = QInputDialog.getText(
+            self, "Переименовать", "Имя:", text=name
+        )
+        if not ok or widget is None:
+            return
+        new_name = new_name.strip()
+        if not new_name:
+            QMessageBox.warning(self, "Ошибка", "Введите имя ссылки")
+            return
+        pairs: list[tuple[str, str]] = []
+        for row in range(widget.count()):
+            row_item = widget.item(row)
+            row_name, row_target = row_item.data(Qt.ItemDataRole.UserRole)
+            if row_item is item:
+                row_name = new_name
+            pairs.append((row_name, row_target))
+        self._persist_links(pairs)
+
+    def _delete_link(self) -> None:
+        widget = self._links_list
+        item = widget.currentItem() if widget is not None else None
+        if item is None or widget is None:
+            QMessageBox.information(self, "Ссылки", "Выберите ссылку")
+            return
+        pairs = []
+        for row in range(widget.count()):
+            row_item = widget.item(row)
+            if row_item is item:
+                continue
+            pairs.append(row_item.data(Qt.ItemDataRole.UserRole))
+        self._persist_links(pairs)
 
     def _files_page(self) -> QWidget:
         task = self._task
@@ -4062,24 +4512,54 @@ class _TaskDetailTab(QWidget):
                 )
             except ServiceError:
                 files_dir = None
-        if files_dir is None or not source_files_present(files_dir):
+        names = _source_file_names(files_dir)
+        if not names or files_dir is None:
             return self._placeholder("Нет файлов источника")
 
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 4, 0, 0)
-        open_btn = QPushButton("Открыть папку файлов")
-        open_btn.clicked.connect(
-            lambda _checked=False, d=files_dir: self._open_files_dir(d)
+        file_list = QListWidget()
+        for name in names:
+            item = QListWidgetItem(name)
+            item.setData(Qt.ItemDataRole.UserRole, str(files_dir / name))
+            file_list.addItem(item)
+        file_list.itemDoubleClicked.connect(
+            lambda item: self._open_source_file(
+                Path(item.data(Qt.ItemDataRole.UserRole))
+            )
         )
-        layout.addWidget(open_btn)
-        for name in sorted(existing_source_file_names(files_dir)):
-            layout.addWidget(QLabel(name))
-        layout.addStretch()
+        layout.addWidget(file_list, 1)
+        row = QHBoxLayout()
+        open_btn = QPushButton("Открыть папку")
+        open_btn.setObjectName("secondaryButton")
+        open_btn.clicked.connect(lambda: self._open_source_files_dir(files_dir))
+        row.addWidget(open_btn)
+        row.addStretch()
+        layout.addLayout(row)
         return page
 
-    def _open_files_dir(self, files_dir: Path) -> None:
+    def _open_source_files_dir(self, files_dir: Path) -> None:
         try:
             open_target(str(files_dir))
+        except PlatformOpenError as exc:
+            QMessageBox.warning(self, "Файлы", str(exc))
+
+    def _open_source_file(self, path: Path) -> None:
+        try:
+            open_file(path)
+        except NoDefaultProgramError:
+            program, _selected = QFileDialog.getOpenFileName(
+                self,
+                "Программа",
+                "",
+                "Все файлы (*)",
+            )
+            if not program:
+                return
+            try:
+                open_with_program(program, path)
+            except PlatformOpenError as exc:
+                QMessageBox.warning(self, "Файлы", str(exc))
         except PlatformOpenError as exc:
             QMessageBox.warning(self, "Файлы", str(exc))

@@ -1,0 +1,22 @@
+---
+description: Bump the version on every development change, tag it, build the current OS, and report the version
+alwaysApply: true
+---
+
+# Версия, тег и сборка
+
+Любая разработка, которая меняет этот проект, поднимает версию до окончания работы. Номер один и тот же в `src/taskmanager/version.py` (`_FALLBACK_VERSION`), `pyproject.toml` и `uv.lock`. В `src/taskmanager/resources/whats_new.md` — раздел этой версии.
+
+- Новое поведение: minor, патч сбрасывается (`0.10.8` → `0.11.0`).
+- Только исправление: patch (`0.10.8` → `0.10.9`).
+- И то и другое: minor, патч сбрасывается.
+
+После коммита с этой версией создай локальный тег `vX.Y.Z` и отправь его в удалённый репозиторий вместе с веткой (`git push origin HEAD` и `git push origin vX.Y.Z`).
+
+Собери исполняемый файл под текущую ОС, как в README: `uv run pyinstaller` и `scripts/package_github_asset.py`. На Linux это `dist/TaskManager`, на Windows — `dist/TaskManager.exe`. Чужую ОС не собирать.
+
+В ответе пользователю в конце работы напиши версию, до которой поднято.
+
+Раздел заметок — заголовок `## X.Y.Z` и русский список того, что появилось или что исправлено. Пиши для пользователя: без имён файлов, коммитов и того, как собран код. Если раздел этой версии уже есть, допиши пункты в него. Второй заголовок той же версии не добавляй.
+
+Put a new patch section above older sections of the same minor line. Do not invent notes for older versions. The «Что нового» window shows the whole current minor line, newest patch first, and lists other minor lines in the dropdown — not individual patches.

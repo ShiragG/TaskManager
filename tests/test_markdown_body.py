@@ -9,6 +9,7 @@ from taskmanager.domain.markdown_body import (
     markdown_to_plain,
     markdown_to_plain_with_urls,
     preview_html,
+    render_history_html,
     render_markdown,
     toggle_task,
 )
@@ -184,3 +185,21 @@ def test_drop_images_keeps_text_and_removes_pictures():
     plain = html_to_markdown("**keep** ![](pic.png)\n\nstay", drop_images=True)
     assert plain == "**keep** \n\nstay"
     assert strip_markdown_images("see ![](a.png) tail") == "see  tail"
+
+
+def test_history_html_shows_a_saved_picture_and_a_missing_name(tmp_path: Path):
+    rows = [
+        {
+            "date": "2",
+            "user_name": "Новый",
+            "status_label": "",
+            "comment": "текст\n\n![shot.png](shot.png)",
+        }
+    ]
+    missing = render_history_html(rows, files_dir=tmp_path)
+    assert "shot.png" in missing
+    assert "<img" not in missing
+    (tmp_path / "shot.png").write_bytes(b"png")
+    shown = render_history_html(rows, files_dir=tmp_path)
+    assert (tmp_path / "shot.png").resolve().as_uri() in shown
+    assert "Новый" in shown

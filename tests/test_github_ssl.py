@@ -32,12 +32,14 @@ def test_github_urlopen_passes_ssl_context(monkeypatch):
 
         headers = {}
 
-    def fake_urlopen(request, timeout=None, context=None):
+    def fake_open(self, request, *, timeout, context):
         captured["context"] = context
         captured["timeout"] = timeout
         return FakeResp()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        "taskmanager.infrastructure.abortable_http.AbortableHttp.open", fake_open
+    )
     req = __import__("urllib.request", fromlist=["Request"]).Request("https://example.com")
     github_urlopen(req, timeout=12)
     assert captured["context"] is not None
@@ -61,11 +63,13 @@ def test_update_service_urlopen_gets_ssl_context(monkeypatch):
         def __exit__(self, *a):
             return False
 
-    def fake_urlopen(request, timeout=None, context=None):
+    def fake_open(self, request, *, timeout, context):
         captured["context"] = context
         return FakeResp()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        "taskmanager.infrastructure.abortable_http.AbortableHttp.open", fake_open
+    )
     release = UpdateService().fetch_latest_release()
     assert release.tag == "v1.0.0"
     assert captured["context"] is not None
@@ -82,10 +86,12 @@ def test_certificate_error_is_not_network_message():
 
 
 def test_update_service_maps_cert_error(monkeypatch):
-    def boom(request, timeout=None, context=None):
+    def boom(self, request, *, timeout, context):
         raise urllib.error.URLError(ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED"))
 
-    monkeypatch.setattr("urllib.request.urlopen", boom)
+    monkeypatch.setattr(
+        "taskmanager.infrastructure.abortable_http.AbortableHttp.open", boom
+    )
     try:
         UpdateService().fetch_latest_release()
     except UpdateError as exc:

@@ -3,7 +3,13 @@ from pathlib import Path
 
 from taskmanager.infrastructure.filesystem import TaskFilesystem
 from taskmanager.infrastructure.paths import resolve_work_dir
-from taskmanager.infrastructure.platform_open import PlatformOpenError, open_target
+from taskmanager.infrastructure.platform_open import (
+    NoDefaultProgramError,
+    PlatformOpenError,
+    open_file,
+    open_target,
+    open_with_program,
+)
 from taskmanager.infrastructure.sqlite_repo import SqliteRepository
 from taskmanager.services.settings_service import Settings
 from taskmanager.services.task_service import CreateTaskRequest, TaskService
@@ -70,6 +76,60 @@ def test_task_folder_openable_when_cwd_differs_from_app_dir(
     open_target(str(path))
     assert Path(launched[0]).resolve() == expected.resolve()
     repo.close()
+
+
+def test_open_file_missing_handler_and_other_errors(monkeypatch, tmp_path: Path):
+    path = tmp_path / "note.bin"
+    path.write_bytes(b"x")
+
+    class _Result:
+        def __init__(self, code: int, stderr: str = "", stdout: str = "") -> None:
+            self.returncode = code
+            self.stderr = stderr
+            self.stdout = stdout
+
+    monkeypatch.setattr(
+        "taskmanager.infrastructure.platform_open.subprocess.run",
+        lambda *args, **kwargs: _Result(4, "xdg-open: no method available for opening"),
+    )
+    try:
+        open_file(path)
+        raise AssertionError("expected NoDefaultProgramError")
+    except NoDefaultProgramError:
+        pass
+
+    monkeypatch.setattr(
+        "taskmanager.infrastructure.platform_open.subprocess.run",
+        lambda *args, **kwargs: _Result(2, "No such file or directory"),
+    )
+    try:
+        open_file(path)
+        raise AssertionError("expected PlatformOpenError")
+    except NoDefaultProgramError:
+        raise AssertionError("missing file is not a missing program")
+    except PlatformOpenError:
+        pass
+
+
+def test_open_with_program_does_not_remember(monkeypatch, tmp_path: Path):
+    path = tmp_path / "note.bin"
+    path.write_bytes(b"x")
+    launched: list[list[str]] = []
+
+    def fake_popen(cmd, *args, **kwargs):
+        launched.append(list(cmd))
+
+        class _Proc:
+            pass
+
+        return _Proc()
+
+    monkeypatch.setattr(
+        "taskmanager.infrastructure.platform_open.subprocess.Popen",
+        fake_popen,
+    )
+    open_with_program("/usr/bin/custom", path)
+    assert launched == [["/usr/bin/custom", str(path)]]
 
 
 def test_open_target_missing_path_raises():

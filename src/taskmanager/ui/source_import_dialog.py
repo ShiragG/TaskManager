@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from taskmanager.services.source_host import SourceHost
 from taskmanager.services.source_protocol import (
+    SourceCancelled,
     SourceDraft,
     SourceModuleError,
     SourceStatusOption,
@@ -174,6 +175,9 @@ class SourceImportDialog(QDialog):
         self._buttons.rejected.connect(self.reject)
         layout.addWidget(self._buttons)
         self._busy = False
+        self._io_active = False
+        self._cancel_io = False
+        self._reject_after_io = False
 
         if self.module_combo.count() == 0:
             self.hint.setText("Нет включённых модулей — настройте их в Настройках.")
@@ -243,8 +247,44 @@ class SourceImportDialog(QDialog):
         else:
             self.import_btn.setEnabled(False)
 
+    def cancel_requested(self) -> bool:
+        if self._cancel_io:
+            return True
+        return bool(getattr(self.parent(), "_shutdown_requested", False))
+
+    def _abort_host(self) -> None:
+        abort = getattr(self._host, "abort", None)
+        if callable(abort):
+            abort()
+
+    def _run_host(self, fn):
+        from taskmanager.services.interruptible import run_interruptible
+
+        window = self.parent()
+        runner = getattr(window, "_run_source", None)
+        self._cancel_io = False
+        self._io_active = True
+        try:
+            if callable(runner):
+                return runner(fn, extra_cancel=self.cancel_requested)
+            return run_interruptible(
+                fn,
+                abort=self._abort_host,
+                cancelled=self.cancel_requested,
+                pump=QApplication.processEvents,
+            )
+        finally:
+            self._io_active = False
+            if self._reject_after_io:
+                self._reject_after_io = False
+                QDialog.reject(self)
+
     def reject(self) -> None:
-        if self._busy:
+        if self._io_active or self._busy:
+            self._cancel_io = True
+            self._abort_host()
+            if self._io_active and not self._busy:
+                self._reject_after_io = True
             return
         super().reject()
 
@@ -411,9 +451,14 @@ class SourceImportDialog(QDialog):
         )
         self._loading = True
         try:
-            result = self._host.list_items(
-                module_id, page=page, status_filters=filters
+            result = self._run_host(
+                lambda: self._host.list_items(
+                    module_id, page=page, status_filters=filters
+                )
             )
+        except SourceCancelled:
+            self._loading = False
+            return
         except SourceModuleError as exc:
             logger.warning("list_items failed: %s", exc)
             self._loading = False
@@ -421,6 +466,9 @@ class SourceImportDialog(QDialog):
                 QMessageBox.warning(self, "Импорт", str(exc))
             else:
                 self.hint.setText(f"Ошибка загрузки: {exc}")
+            return
+        if self.cancel_requested():
+            self._loading = False
             return
 
         if not append:
@@ -622,10 +670,16 @@ class SourceImportDialog(QDialog):
             external_id,
         )
         try:
-            draft = self._host.get_item(module_id, external_id)
+            draft = self._run_host(
+                lambda: self._host.get_item(module_id, external_id)
+            )
+        except SourceCancelled:
+            return
         except SourceModuleError as exc:
             logger.warning("get_item failed: %s", exc)
             QMessageBox.warning(self, "Импорт", str(exc))
+            return
+        if self.cancel_requested() or draft is None:
             return
         logger.debug(
             "UI: import draft ready number=%r desc_len=%s files=%s",

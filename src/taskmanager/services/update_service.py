@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from taskmanager.infrastructure.abortable_http import TransferCancelled
 from taskmanager.infrastructure.github_http import (
     github_urlopen,
     wrap_github_url_error,
@@ -411,6 +412,9 @@ class UpdateService:
                         last_report = now
         except UpdateCancelled:
             raise
+        except TransferCancelled:
+            self._cleanup_partial(dest)
+            raise UpdateCancelled("Загрузка отменена") from None
         except urllib.error.URLError as exc:
             logger.exception("Update download failed")
             self._cleanup_partial(dest)

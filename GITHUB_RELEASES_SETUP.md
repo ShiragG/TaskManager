@@ -20,7 +20,7 @@ git push origin v0.2.0
 
 | ОС | Имя asset |
 |----|-----------|
-| Linux | `TaskManager` |
+| Linux | `TaskManager` (собран на Arch; на других дистрибутивах нужна пересборка из исходников) |
 | Windows | `TaskManager.exe` |
 
 Артефакты для релиза — `dist/TaskManager` и `dist/TaskManager.exe` (bootstrap). Каталог `build/onedir-collect/TaskManager-onedir/` на GitHub не прикладывают.

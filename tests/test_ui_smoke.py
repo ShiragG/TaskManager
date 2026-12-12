@@ -16,6 +16,11 @@ from taskmanager.ui.main_window import COL_NUMBER, COL_STATUS, MainWindow
 pytest.importorskip("PySide6")
 
 
+def _close_main_window_quietly(window) -> None:
+    """Harness close must not ask about dirty tabs or quit the shared QApplication."""
+    window._close_without_quit = True
+
+
 @pytest.fixture
 def app_env(tmp_path: Path, qtbot):
     work = tmp_path / "work"
@@ -27,7 +32,7 @@ def app_env(tmp_path: Path, qtbot):
     repo = SqliteRepository(tmp_path / "ui.db")
     service = TaskService(repo, settings)
     window = MainWindow(service, settings, store)
-    qtbot.addWidget(window)
+    qtbot.addWidget(window, before_close_func=_close_main_window_quietly)
     yield window, service
     repo.close()
 
@@ -1545,6 +1550,42 @@ def test_close_event_quits_even_with_tray(app_env, qtbot, monkeypatch):
     assert quits == [True]
 
 
+def test_harness_close_skips_prompt_and_quit(app_env, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import _EmbeddedFieldEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="1",
+            description="текст",
+            create_folder=False,
+        )
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+    editor = window.tabs.widget(1).findChild(_EmbeddedFieldEditor)
+    assert editor is not None
+    editor.editor.set_markdown_mode(True)
+    editor.editor.source_edit.setPlainText("правка")
+    assert window.tabs.widget(1).is_dirty()
+    asked: list[str] = []
+    quits: list[bool] = []
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args, **kwargs: asked.append(args[2])
+    )
+    monkeypatch.setattr(QApplication, "quit", lambda *_a, **_k: quits.append(True))
+    window._close_without_quit = True
+    window.close()
+    assert asked == []
+    assert quits == []
+
+
 def test_status_mark_icon_is_a_circle(qtbot):
     from taskmanager.ui.main_window import status_mark_icon
 
@@ -2354,7 +2395,7 @@ def test_task_detail_tab_has_inner_tabs(app_env, qtbot):
     _open_tab_for_number(window, service, "7")
     widget, inner = _detail_inner_tabs(window, 1)
     labels = [inner.tabText(i) for i in range(inner.count())]
-    assert labels == ["Описание", "Комментарий", "История", "События", "Ссылки", "Файлы"]
+    assert labels == ["Описание", "Комментарий", "История", "Ссылки", "Файлы", "События"]
 
 
 def test_task_detail_tab_history_for_source_task(app_env, qtbot):
@@ -2385,12 +2426,57 @@ def test_task_detail_tab_history_for_source_task(app_env, qtbot):
     widget, inner = _detail_inner_tabs(window, 1)
     history_index = 2
     assert inner.tabText(history_index) == "История"
-    browser = inner.widget(history_index)
     from PySide6.QtWidgets import QTextBrowser
 
-    assert isinstance(browser, QTextBrowser)
+    browser = inner.widget(history_index).findChild(QTextBrowser)
+    assert browser is not None
     assert "Иванов" in browser.toPlainText()
     assert "В работе" in browser.toPlainText()
+
+
+def test_history_order_button_flips_without_rewriting(app_env, qtbot):
+    from PySide6.QtWidgets import QPushButton, QTextBrowser
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="S2",
+            description="d",
+            create_folder=False,
+            source_module_id="m",
+            external_id="2",
+        )
+    )
+    service.repo.replace_history(
+        task.id,
+        [
+            {"date": "02.01.2026", "user_name": "Новый", "status_label": "", "comment": ""},
+            {"date": "01.01.2026", "user_name": "Старый", "status_label": "", "comment": ""},
+        ],
+    )
+    service.archive_task(task.id)
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+    _widget, inner = _detail_inner_tabs(window, 1)
+    assert [inner.tabText(i) for i in range(inner.count())][-1] == "События"
+    page = inner.widget(2)
+    browser = page.findChild(QTextBrowser)
+    button = page.findChild(QPushButton)
+    assert browser is not None and button is not None
+    assert button.text() == "Сначала старые"
+    plain = browser.toPlainText()
+    assert plain.index("Новый") < plain.index("Старый")
+    button.click()
+    assert button.text() == "Сначала новые"
+    plain = browser.toPlainText()
+    assert plain.index("Старый") < plain.index("Новый")
+    stored = service.repo.list_history(task.id)
+    assert [row["user_name"] for row in stored] == ["Новый", "Старый"]
 
 
 def test_task_detail_tab_placeholders_for_plain_task(app_env, qtbot):
@@ -2412,11 +2498,11 @@ def test_task_detail_tab_placeholders_for_plain_task(app_env, qtbot):
     assert history_page.findChild(QLabel).text() == (
         "История доступна только у заявок с источником"
     )
-    files_page = inner.widget(5)
+    files_page = inner.widget(4)
     assert files_page.findChild(QLabel).text() == "Нет файлов источника"
 
 
-def test_task_detail_tab_files_button_opens_folder(app_env, qtbot, monkeypatch):
+def test_task_detail_tab_files_open_with_default_program(app_env, qtbot, monkeypatch):
     from PySide6.QtWidgets import QPushButton
 
     from taskmanager.infrastructure.filesystem import source_files_dir
@@ -2437,15 +2523,25 @@ def test_task_detail_tab_files_button_opens_folder(app_env, qtbot, monkeypatch):
     (files_dir / "file.txt").write_text("x", encoding="utf-8")
 
     opened: list[str] = []
-    monkeypatch.setattr(mw, "open_target", lambda path: opened.append(str(path)))
+    folders: list[str] = []
+    monkeypatch.setattr(mw, "open_file", lambda path: opened.append(str(path)))
+    monkeypatch.setattr(mw, "open_target", lambda target: folders.append(str(target)))
 
     _open_tab_for_number(window, service, "F1")
     widget, inner = _detail_inner_tabs(window, 1)
-    files_page = inner.widget(5)
+    files_page = inner.widget(4)
+    from PySide6.QtWidgets import QListWidget
+
+    file_list = files_page.findChild(QListWidget)
+    assert file_list is not None
+    file_list.setCurrentRow(0)
     button = files_page.findChild(QPushButton)
-    assert button is not None and button.text() == "Открыть папку файлов"
+    assert button is not None and button.text() == "Открыть папку"
     button.click()
-    assert opened == [str(files_dir)]
+    assert opened == []
+    assert folders == [str(files_dir)]
+    file_list.itemDoubleClicked.emit(file_list.item(0))
+    assert opened == [str(files_dir / "file.txt")]
 
 
 def test_open_selected_in_tabs_opens_multiple(app_env, qtbot):
@@ -2506,6 +2602,60 @@ def test_close_task_tabs_variants(app_env, qtbot):
     window._close_task_tabs(keep_current=True)
     assert window.tabs.count() == 2  # «Заявки» + текущая
     assert window.tabs.tabBar().tabData(1) == ids[3]
+
+    for tid in ids:
+        window._open_task_tab(tid)
+    window._close_task_tabs()
+    assert window.tabs.count() == 1
+    assert window.tabs.tabText(0) == "Заявки"
+
+
+def _menu_labels(menu) -> list[str]:
+    return [action.text() for action in menu.actions()]
+
+
+def test_close_all_menu_and_cancel(app_env, qtbot, monkeypatch):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import _EmbeddedFieldEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    tasks = [
+        service.create_task(
+            CreateTaskRequest(
+                project_id=project.id,
+                number=number,
+                description="текст",
+                create_folder=False,
+            )
+        )
+        for number in ("1", "2", "3")
+    ]
+    window.reload_projects()
+    assert "Закрыть все" not in _menu_labels(window._tab_context_menu(0))
+
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    for task in tasks:
+        window._open_task_tab(task.id)
+    assert "Закрыть все" in _menu_labels(window._tab_context_menu(0))
+    task_menu = _menu_labels(window._tab_context_menu(1))
+    assert "Закрыть вкладку" in task_menu
+    assert "Закрыть все" in task_menu
+
+    middle = window.tabs.widget(2)
+    editor = middle.findChild(_EmbeddedFieldEditor)
+    assert editor is not None
+    editor.editor.set_markdown_mode(True)
+    editor.editor.source_edit.setPlainText("правка")
+    assert middle.is_dirty()
+    monkeypatch.setattr(window, "_ask_save_discard_or_cancel", lambda: "cancel")
+    window._close_task_tabs()
+    assert window.tabs.count() == 3  # «Заявки» + две: отмена на средней остановила первую
+    assert window.tabs.tabBar().tabData(2) == tasks[1].id
+    monkeypatch.setattr(window, "_ask_save_discard_or_cancel", lambda: "discard")
+    window._close_task_tabs()
+    assert window.tabs.count() == 1
 
 
 def test_refresh_task_tab_updates_snapshot(app_env, qtbot):
@@ -2770,4 +2920,448 @@ def test_close_dirty_tab_prompts(app_env, qtbot, monkeypatch):
     answers = ["discard"]
     window._on_task_tab_close_requested(1)
     assert window.tabs.count() == 1  # не сохранять -> вкладка закрыта
+
+
+def test_opening_tab_does_not_mark_dirty_or_write(app_env, qtbot):
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    stored = "первая\n\nвторая"
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="1",
+            description=stored,
+            comment=stored,
+            create_folder=False,
+        )
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+
+    assert window.tabs.tabText(1) == "№1"
+    assert not window.tabs.widget(1).is_dirty()
+    fresh = service.get_task(task.id)
+    assert fresh.description == stored
+    assert fresh.comment == stored
+
+
+def test_source_description_is_readonly_and_copyable(app_env, qtbot):
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtWidgets import QApplication, QPushButton, QTextBrowser
+
+    from taskmanager.ui.main_window import _EmbeddedFieldEditor
+
+    window, service = app_env
+    project = service.create_project("P")
+    service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="S1",
+            description="текст источника",
+            comment="заметка",
+            create_folder=False,
+            source_module_id="m",
+            external_id="1",
+        )
+    )
+    _open_tab_for_number(window, service, "S1")
+    widget, inner = _detail_inner_tabs(window, 1)
+    description = inner.widget(0)
+    comment = inner.widget(1)
+    assert isinstance(description, QTextBrowser)
+    assert isinstance(comment, _EmbeddedFieldEditor)
+    assert "Сохранить" not in {b.text() for b in description.findChildren(QPushButton)}
+    assert not widget.is_dirty()
+    cursor = description.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    description.setTextCursor(cursor)
+    description.copy()
+    assert "текст источника" in QApplication.clipboard().text()
+
+    comment.editor.set_markdown_mode(True)
+    comment.editor.source_edit.setPlainText("новая заметка")
+    assert widget.is_dirty()
+    assert comment.save_btn.isEnabled()
+    comment.save_btn.click()
+    fresh = service.get_task(widget._task.id)
+    assert fresh.description == "текст источника"
+    assert fresh.comment == "новая заметка"
+
+
+def test_links_open_add_rename_delete(app_env, qtbot, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QInputDialog, QListWidget, QPushButton
+
+    from taskmanager.ui import main_window as mw
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="L1",
+            create_folder=False,
+            links=[("Документ", "https://example.com/a")],
+        )
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(window, "_open_link", lambda target: opened.append(target))
+    window.settings.project_display_mode = "dropdown"
+    window.reload_projects()
+    window._open_task_tab(task.id)
+    _widget, inner = _detail_inner_tabs(window, 1)
+    page = inner.widget(3)
+    link_list = page.findChild(QListWidget)
+    assert link_list is not None and link_list.count() == 1
+    link_list.itemClicked.emit(link_list.item(0))
+    assert opened == []
+    link_list.itemDoubleClicked.emit(link_list.item(0))
+    assert opened == ["https://example.com/a"]
+
+    monkeypatch.setattr(
+        mw, "_ask_link_pair", lambda _parent: ("Ещё", "https://example.com/b")
+    )
+    add = next(b for b in page.findChildren(QPushButton) if b.text() == "Добавить")
+    add.click()
+    names = {link.name for link in service.get_task(task.id).links}
+    assert names == {"Документ", "Ещё"}
+
+    def select_named(name: str) -> None:
+        for row in range(link_list.count()):
+            item = link_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole)[0] == name:
+                link_list.setCurrentItem(item)
+                return
+        raise AssertionError(name)
+
+    select_named("Документ")
+    monkeypatch.setattr(
+        QInputDialog, "getText", lambda *args, **kwargs: ("Переименовано", True)
+    )
+    rename = next(
+        b for b in page.findChildren(QPushButton) if b.text() == "Переименовать"
+    )
+    rename.click()
+    renamed = {
+        (link.name, link.target) for link in service.get_task(task.id).links
+    }
+    assert renamed == {
+        ("Переименовано", "https://example.com/a"),
+        ("Ещё", "https://example.com/b"),
+    }
+
+    select_named("Ещё")
+    delete = next(b for b in page.findChildren(QPushButton) if b.text() == "Удалить")
+    delete.click()
+    left = {(link.name, link.target) for link in service.get_task(task.id).links}
+    assert left == {("Переименовано", "https://example.com/a")}
+
+
+def test_events_page_create_and_double_click(app_env, qtbot, monkeypatch):
+    from datetime import date, time
+
+    from PySide6.QtWidgets import QListWidget, QPushButton
+
+    from taskmanager.domain import ReminderRule
+    from taskmanager.ui import main_window as mw
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="E1", create_folder=False)
+    )
+    series = service.create_reminder(
+        task.id,
+        text="пинг",
+        time_of_day=time(9, 0),
+        rule=ReminderRule.ONCE,
+        once_date=date(2026, 8, 10),
+    )
+    seen: list[int | None] = []
+
+    class _Stop(mw.ReminderEditDialog):
+        def exec(self):  # type: ignore[override]
+            seen.append(self._series_id)
+            return mw.ReminderEditDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(mw, "ReminderEditDialog", _Stop)
+    window.settings.project_display_mode = "dropdown"
+    window.reload_projects()
+    window._open_task_tab(task.id)
+    _widget, inner = _detail_inner_tabs(window, 1)
+    page = inner.widget(5)
+    create = next(b for b in page.findChildren(QPushButton) if b.text() == "Создать")
+    create.click()
+    assert seen == [None]
+    event_list = page.findChild(QListWidget)
+    assert event_list is not None and event_list.count() == 1
+    event_list.itemDoubleClicked.emit(event_list.item(0))
+    assert seen == [None, series.id]
+
+
+def test_events_page_delete_confirms_like_the_dialog(app_env, qtbot, monkeypatch):
+    from datetime import date, time
+
+    from PySide6.QtWidgets import QListWidget, QMessageBox, QPushButton
+
+    from taskmanager.domain import ReminderRule
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="E2", create_folder=False)
+    )
+    service.create_reminder(
+        task.id,
+        text="пинг",
+        time_of_day=time(9, 0),
+        rule=ReminderRule.ONCE,
+        once_date=date(2026, 8, 10),
+    )
+    _open_tab_for_number(window, service, "E2")
+    _widget, inner = _detail_inner_tabs(window, 1)
+    page = inner.widget(5)
+    delete = next(
+        b for b in page.findChildren(QPushButton) if b.text() == "Удалить событие"
+    )
+    infos: list[str] = []
+    questions: list[str] = []
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args, **kwargs: infos.append(args[2])
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: questions.append(args[2]) or answers.pop(0),
+    )
+    delete.click()
+    assert infos == ["Выберите событие"]
+    assert questions == []
+    assert len(service.list_reminders(task.id)) == 1
+
+    event_list = page.findChild(QListWidget)
+    assert event_list is not None
+    event_list.setCurrentRow(0)
+    delete.click()
+    assert questions == ["Удалить событие?"]
+    assert len(service.list_reminders(task.id)) == 1
+    delete.click()
+    assert service.list_reminders(task.id) == []
+    assert event_list.count() == 0
+
+
+def _button_row_labels(page) -> list[str]:
+    layout = page.layout()
+    assert layout is not None
+    row = layout.itemAt(layout.count() - 1).layout()
+    assert row is not None
+    labels = []
+    for index in range(row.count()):
+        widget = row.itemAt(index).widget()
+        if widget is not None:
+            labels.append(widget.text())
+    return labels
+
+
+def test_list_page_buttons_sit_under_the_list(app_env, qtbot):
+    from PySide6.QtWidgets import QListWidget
+
+    from taskmanager.infrastructure.filesystem import source_files_dir
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,
+            number="B1",
+            create_folder=True,
+            links=[("Документ", "https://example.com")],
+        )
+    )
+    files_dir = source_files_dir(service.task_folder_path(task.id))
+    files_dir.mkdir(parents=True, exist_ok=True)
+    (files_dir / "file.txt").write_text("x", encoding="utf-8")
+    _open_tab_for_number(window, service, "B1")
+    _widget, inner = _detail_inner_tabs(window, 1)
+
+    links = inner.widget(3)
+    files = inner.widget(4)
+    events = inner.widget(5)
+    for page in (events, links, files):
+        assert isinstance(page.layout().itemAt(0).widget(), QListWidget)
+    assert _button_row_labels(events) == ["Создать", "Удалить событие"]
+    assert _button_row_labels(links) == ["Добавить", "Переименовать", "Удалить"]
+    assert _button_row_labels(files) == ["Открыть папку"]
+
+
+def test_file_without_program_asks_once(app_env, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QListWidget, QMessageBox
+
+    from taskmanager.infrastructure.filesystem import source_files_dir
+    from taskmanager.infrastructure.platform_open import (
+        NoDefaultProgramError,
+        PlatformOpenError,
+    )
+    from taskmanager.ui import main_window as mw
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id, number="F2", description="d", create_folder=True
+        )
+    )
+    files_dir = source_files_dir(service.task_folder_path(task.id))
+    files_dir.mkdir(parents=True, exist_ok=True)
+    (files_dir / "file.bin").write_bytes(b"x")
+
+    def missing(_path):
+        raise NoDefaultProgramError("нет программы")
+
+    launched: list[tuple[str, str]] = []
+    monkeypatch.setattr(mw, "open_file", missing)
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: ("/usr/bin/custom", ""),
+    )
+    monkeypatch.setattr(
+        mw,
+        "open_with_program",
+        lambda program, path: launched.append((program, str(path))),
+    )
+    _open_tab_for_number(window, service, "F2")
+    _widget, inner = _detail_inner_tabs(window, 1)
+    page = inner.widget(4)
+    file_list = page.findChild(QListWidget)
+    assert file_list is not None
+    file_list.setCurrentRow(0)
+    file_list.itemDoubleClicked.emit(file_list.item(0))
+    assert launched == [("/usr/bin/custom", str(files_dir / "file.bin"))]
+
+    def other(_path):
+        raise PlatformOpenError("диск недоступен")
+
+    shown: list[str] = []
+    monkeypatch.setattr(mw, "open_file", other)
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("asked")),
+    )
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args, **kwargs: shown.append(str(args))
+    )
+    file_list.itemDoubleClicked.emit(file_list.item(0))
+    assert shown
+    assert "диск недоступен" in shown[0]
+
+
+def test_archive_dropdown_opens_readonly_tab(app_env, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox, QPushButton
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="A1", create_folder=False)
+    )
+    service.archive_task(task.id)
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window.archive_cb.setChecked(True)
+    table = window.current_table()
+    assert table is not None
+    row = _row_for_number(table, "A1")
+    table.selectRow(row)
+    messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args, **kwargs: messages.append(str(args)),
+    )
+    window._on_table_double_clicked(table.model().index(row, 0))
+    assert messages == []
+    assert window.tabs.count() == 2
+    widget = window.tabs.widget(1)
+    assert widget._read_only
+    labels = {b.text() for b in widget.findChildren(QPushButton)}
+    assert "Сохранить" not in labels
+    assert "Создать" not in labels
+    assert "Удалить событие" not in labels
+    assert "Добавить" not in labels
+
+
+def test_archive_project_tabs_double_click_opens_nothing(app_env, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="A2", create_folder=False)
+    )
+    service.archive_task(task.id)
+    window.reload_projects()
+    window.archive_cb.setChecked(True)
+    table = window.current_table()
+    assert table is not None
+    row = _row_for_number(table, "A2")
+    table.selectRow(row)
+    messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args, **kwargs: messages.append(str(args)),
+    )
+    before = window.tabs.count()
+    window._on_table_double_clicked(table.model().index(row, 1))
+    assert messages == []
+    assert window.tabs.count() == before
+
+
+def test_number_click_copies_and_selection_does_not(app_env, qtbot):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
+    from taskmanager.ui.main_window import _TaskNumberLabel
+
+    window, service = app_env
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(project_id=project.id, number="42", create_folder=False)
+    )
+    window.settings.project_display_mode = PROJECT_DISPLAY_DROPDOWN
+    window.reload_projects()
+    window._open_task_tab(task.id)
+    label = window.tabs.widget(1).findChild(_TaskNumberLabel)
+    assert label is not None
+    flags = label.textInteractionFlags()
+    assert flags & Qt.TextInteractionFlag.TextSelectableByMouse
+    QApplication.clipboard().setText("")
+    qtbot.mouseClick(label, Qt.MouseButton.LeftButton)
+    assert QApplication.clipboard().text() == "42"
+    assert window.statusBar().currentMessage() == "Номер скопирован"
+
+    label.setSelection(1, 2)
+    assert label.hasSelectedText()
+    QApplication.clipboard().setText("keep")
+    pos = QPointF(4, 4)
+    event = QMouseEvent(
+        QEvent.Type.MouseButtonRelease,
+        pos,
+        QPointF(label.mapToGlobal(pos.toPoint())),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    label.mouseReleaseEvent(event)
+    assert QApplication.clipboard().text() == "keep"
+    assert label.selectedText()
 

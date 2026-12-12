@@ -15,6 +15,10 @@ from taskmanager.ui.whats_new_dialog import WhatsNewDialog, show_whats_new
 pytest.importorskip("PySide6")
 
 
+def _close_main_window_quietly(window) -> None:
+    window._close_without_quit = True
+
+
 @pytest.fixture
 def app_env(tmp_path: Path, qtbot):
     work = tmp_path / "work"
@@ -25,7 +29,7 @@ def app_env(tmp_path: Path, qtbot):
     repo = SqliteRepository(tmp_path / "ui.db")
     service = TaskService(repo, settings)
     window = MainWindow(service, settings, store)
-    qtbot.addWidget(window)
+    qtbot.addWidget(window, before_close_func=_close_main_window_quietly)
     yield window, service
     repo.close()
 

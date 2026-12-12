@@ -384,6 +384,10 @@ def test_list_missed_includes_standalone_event(service: TaskService):
     assert when.date() == past.date()
 
 
+def _close_main_window_quietly(window) -> None:
+    window._close_without_quit = True
+
+
 @pytest.fixture
 def reminder_ui(tmp_path: Path, qtbot):
     pytest.importorskip("PySide6")
@@ -398,7 +402,7 @@ def reminder_ui(tmp_path: Path, qtbot):
     repo = SqliteRepository(tmp_path / "rem-ui.db")
     svc = TaskService(repo, settings)
     window = MainWindow(svc, settings, store)
-    qtbot.addWidget(window)
+    qtbot.addWidget(window, before_close_func=_close_main_window_quietly)
     yield window, svc, qtbot
     repo.close()
 

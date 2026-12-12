@@ -158,55 +158,6 @@ def test_import_download_writes_into_files_subdir(tmp_path: Path, monkeypatch):
     repo.close()
 
 
-def test_description_files_button_disabled_without_dir(qtbot):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    dialog = RichTextEditDialog(title="Описание", show_source_files_button=True)
-    qtbot.addWidget(dialog)
-    assert dialog.source_files_button is not None
-    assert dialog.source_files_button.text() == "Файлы"
-    assert not dialog.source_files_button.isEnabled()
-
-
-def test_description_files_button_disabled_empty_dir(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    files = tmp_path / SOURCE_FILES_DIR_NAME
-    files.mkdir()
-    dialog = RichTextEditDialog(
-        title="Описание",
-        show_source_files_button=True,
-        source_files_dir=files,
-    )
-    qtbot.addWidget(dialog)
-    assert dialog.source_files_button is not None
-    assert not dialog.source_files_button.isEnabled()
-
-
-def test_description_files_button_enabled_when_file_present(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    files = tmp_path / SOURCE_FILES_DIR_NAME
-    files.mkdir()
-    (files / "a.pdf").write_bytes(b"x")
-    dialog = RichTextEditDialog(
-        title="Описание",
-        show_source_files_button=True,
-        source_files_dir=files,
-    )
-    qtbot.addWidget(dialog)
-    assert dialog.source_files_button is not None
-    assert dialog.source_files_button.isEnabled()
-
-
-def test_comment_has_no_files_button(qtbot):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    dialog = RichTextEditDialog(title="Комментарий")
-    qtbot.addWidget(dialog)
-    assert dialog.source_files_button is None
-
-
 def test_task_dialog_description_row_gets_files_dir(tmp_path: Path, qtbot):
     from taskmanager.ui.dialogs import TaskDialog
 
@@ -222,23 +173,3 @@ def test_task_dialog_description_row_gets_files_dir(tmp_path: Path, qtbot):
     assert dialog.comment_row.source_files_dir is None
 
 
-def test_files_button_opens_folder(tmp_path: Path, qtbot, monkeypatch):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    files = tmp_path / SOURCE_FILES_DIR_NAME
-    files.mkdir()
-    (files / "a.pdf").write_bytes(b"x")
-    opened: list[str] = []
-    monkeypatch.setattr(
-        "taskmanager.ui.dialogs.open_target", lambda target: opened.append(target)
-    )
-    dialog = RichTextEditDialog(
-        title="Описание",
-        show_source_files_button=True,
-        source_files_dir=files,
-    )
-    qtbot.addWidget(dialog)
-    assert dialog.source_files_button is not None
-    dialog.source_files_button.click()
-    assert opened == [str(files)]
-    assert files.is_dir()

@@ -1,67 +1,30 @@
 from __future__ import annotations
 
-import base64
 import logging
-import re
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import (
-    QBuffer,
-    QByteArray,
-    QDate,
-    QIODevice,
-    QMimeData,
-    QPoint,
-    QPointF,
-    QRect,
-    QRectF,
-    QSize,
-    Qt,
-    QUrl,
-)
-from PySide6.QtGui import (
-    QAction,
-    QBrush,
-    QColor,
-    QContextMenuEvent,
-    QFont,
-    QImage,
-    QImageReader,
-    QKeySequence,
-    QMouseEvent,
-    QPixmap,
-    QTextCharFormat,
-    QTextCursor,
-    QTextDocument,
-    QTextImageFormat,
-    QTextListFormat,
-)
+from PySide6.QtCore import QDate, Qt
+from PySide6.QtGui import QBrush, QColor, QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMainWindow,
-    QMenu,
     QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QTextBrowser,
-    QTextEdit,
-    QToolBar,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -82,34 +45,12 @@ from taskmanager.domain import (
     parse_workflow_status,
     priority_color_hex,
 )
-from taskmanager.infrastructure.filesystem import source_files_present
+from taskmanager.services.settings_service import Settings
 from taskmanager.ui.markdown_editor import MarkdownEditRow
-from taskmanager.infrastructure.platform_open import PlatformOpenError, open_target
-from taskmanager.services.inline_images import sniff_image
-from taskmanager.services.settings_service import (
-    DEFAULT_IMAGE_PREVIEW_WIDTH,
-    IMAGE_PREVIEW_SMALL,
-    Settings,
-)
 
 logger = logging.getLogger(__name__)
 
 SWATCH_SIZE = 22
-SMALL_IMAGE_PREVIEW_WIDTH = IMAGE_PREVIEW_SMALL
-_IMAGE_RESIZE_MIN = 40
-_IMAGE_CORNER_HIT = 16
-_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
-_IMG_WIDTH_ATTR_RE = re.compile(r"\bwidth\s*=\s*[\"']?(\d+)", re.IGNORECASE)
-_IMG_WIDTH_STYLE_RE = re.compile(r"width\s*:\s*(\d+)px", re.IGNORECASE)
-
-
-def source_image_widths(html: str) -> list[int | None]:
-    """Width of each <img> in source HTML; None if that tag has no width."""
-    widths: list[int | None] = []
-    for tag in _IMG_TAG_RE.findall(html or ""):
-        match = _IMG_WIDTH_ATTR_RE.search(tag) or _IMG_WIDTH_STYLE_RE.search(tag)
-        widths.append(int(match.group(1)) if match else None)
-    return widths
 
 
 class ColorSwatchButton(QToolButton):
@@ -183,714 +124,44 @@ class ProjectDialog(QDialog):
 DirectoryDialog = ProjectDialog
 
 
-def _qimage_png_bytes(image: QImage) -> bytes:
-    ba = QByteArray()
-    buf = QBuffer(ba)
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    image.save(buf, "PNG")
-    buf.close()
-    return bytes(ba)
+def history_browser_page(
+    rows: list[dict[str, str]], *, files_dir: Path | None = None
+) -> QWidget | None:
+    """History list with a bottom-left order button. None when there are no rows.
 
+    The button flips newest-first and oldest-first in the view only.
+    """
+    from taskmanager.domain.markdown_body import render_history_html
 
-def _data_uri_img_html(
-    data: bytes, mime: str, *, width: int = DEFAULT_IMAGE_PREVIEW_WIDTH
-) -> str:
-    b64 = base64.b64encode(data).decode("ascii")
-    display_width = width
-    if display_width <= 0:
-        image = QImage()
-        image.loadFromData(data)
-        display_width = image.width() if not image.isNull() else 0
-    if display_width > 0:
-        return f'<img src="data:{mime};base64,{b64}" width="{display_width}">'
-    return f'<img src="data:{mime};base64,{b64}">'
-
-
-def _image_source_path(name: str) -> str:
-    if name.startswith("file:"):
-        return QUrl(name).toLocalFile()
-    if name and not name.startswith("data:"):
-        return name
-    return ""
-
-
-def _natural_image_size(
-    fmt: QTextImageFormat, cache: dict[str, QSize] | None = None
-) -> QSize:
-    name = fmt.name()
-    if cache is not None and name in cache:
-        return QSize(cache[name])
-    path = _image_source_path(name)
-    if path:
-        size = QImageReader(path).size()
-        if size.isValid() and size.width() > 0:
-            if cache is not None:
-                cache[name] = QSize(size)
-            return size
-    image = QImage()
-    if name.startswith("data:"):
-        comma = name.find(",")
-        if comma >= 0:
-            try:
-                image.loadFromData(base64.b64decode(name[comma + 1:]))
-            except Exception:
-                image = QImage()
-    elif path:
-        image = QImage(path)
-    if image.isNull():
-        return QSize(max(int(fmt.width()), 0), max(int(fmt.height()), 0))
-    if cache is not None:
-        cache[name] = image.size()
-    return image.size()
-
-
-def _read_preview_pixmap(name: str, _display_width: int = 0) -> tuple[QPixmap, QSize]:
-    """Load original image pixels; HTML width controls on-screen size."""
-    pix = QPixmap()
-    path = _image_source_path(name)
-    if path:
-        pix = QPixmap(path)
-    elif name.startswith("data:"):
-        comma = name.find(",")
-        if comma >= 0:
-            try:
-                pix.loadFromData(base64.b64decode(name[comma + 1:]))
-            except Exception:
-                return QPixmap(), QSize(0, 0)
-    if pix.isNull():
-        return pix, QSize(0, 0)
-    return pix, pix.size()
-
-
-def _ancestor_main_window(widget: QWidget | None) -> QMainWindow | None:
-    current = widget
-    while current is not None:
-        if isinstance(current, QMainWindow):
-            return current
-        current = current.parentWidget()
-    return None
-
-
-class _ImageHit:
-    __slots__ = ("cursor", "view_rect", "position")
-
-    def __init__(self, cursor: QTextCursor, view_rect: QRect, position: int) -> None:
-        self.cursor = cursor
-        self.view_rect = view_rect
-        self.position = position
-
-
-class _LinkAwareTextEdit(QTextEdit):
-    """QTextEdit that opens anchors on Ctrl+click; plain click selects as usual."""
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._drag_resize: tuple[int, int] | None = None
-        self._natural_sizes: dict[str, QSize] = {}
-        self.setMouseTracking(True)
-        self.viewport().setMouseTracking(True)
-        self.image_preview_width = DEFAULT_IMAGE_PREVIEW_WIDTH
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
-        ):
-            pos = event.position().toPoint()
-            href = self.anchorAt(pos)
-            if not href:
-                hit = self._image_hit_at(pos)
-                if hit is not None:
-                    href = hit.cursor.charFormat().toImageFormat().name()
-            if href:
-                self._open_href(href)
-                event.accept()
-                return
-            logger.warning("Ctrl+click: no href or image src at %s", pos)
-        if event.button() == Qt.MouseButton.LeftButton:
-            hit = self._image_hit_at(event.position().toPoint())
-            if hit is not None and self._near_br_corner(
-                hit.view_rect, event.position().toPoint()
-            ):
-                self._drag_resize = (hit.position, hit.view_rect.left())
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        pos = event.position().toPoint()
-        if self._drag_resize is not None:
-            fragment_pos, left = self._drag_resize
-            new_width = max(_IMAGE_RESIZE_MIN, pos.x() - left)
-            cursor = self._cursor_for_image_at(fragment_pos)
-            if cursor is not None:
-                self.set_image_display_width(cursor, new_width)
-            event.accept()
-            return
-        hit = self._image_hit_at(pos)
-        if hit is not None and self._near_br_corner(hit.view_rect, pos):
-            self.viewport().setCursor(Qt.CursorShape.SizeFDiagCursor)
-        else:
-            self.viewport().unsetCursor()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if self._drag_resize is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._drag_resize = None
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def _open_href(self, href: str) -> None:
-        if href.startswith(("http://", "https://")):
-            target = href
-        else:
-            target = _image_source_path(href) or href
-        try:
-            open_target(target)
-        except PlatformOpenError as exc:
-            logger.warning("Ctrl+click: failed to open %s: %s", target, exc)
-            QMessageBox.warning(self, "Предупреждение", str(exc))
-            return
-        logger.debug("Ctrl+click: opened %s", target)
-
-    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
-        hit = self._image_hit_at(event.pos())
-        if hit is not None:
-            menu = QMenu(self)
-            menu.addAction(
-                "Уменьшенная",
-                lambda c=QTextCursor(hit.cursor): self.set_image_display_width(
-                    c, SMALL_IMAGE_PREVIEW_WIDTH
-                ),
-            )
-            menu.addAction(
-                "Средняя",
-                lambda c=QTextCursor(hit.cursor): self.set_image_display_width(
-                    c, DEFAULT_IMAGE_PREVIEW_WIDTH
-                ),
-            )
-            menu.addAction(
-                "Исходная",
-                lambda c=QTextCursor(hit.cursor): self.set_image_display_width(c, 0),
-            )
-            menu.addAction(
-                "Ширина…",
-                lambda c=QTextCursor(hit.cursor): self._prompt_image_width(c),
-            )
-            menu.exec(event.globalPos())
-            event.accept()
-            return
-        super().contextMenuEvent(event)
-
-    def insertFromMimeData(self, source: QMimeData) -> None:
-        if source.hasImage():
-            image = source.imageData()
-            if isinstance(image, QPixmap):
-                image = image.toImage()
-            if isinstance(image, QImage) and not image.isNull():
-                data = _qimage_png_bytes(image)
-                if sniff_image(data) is not None:
-                    self.textCursor().insertHtml(
-                        _data_uri_img_html(
-                            data, "image/png", width=self.image_preview_width
-                        )
-                    )
-                    self.replace_preview_image_resources()
-                    return
-        super().insertFromMimeData(source)
-        self.replace_preview_image_resources()
-
-    def iter_image_cursors(self) -> list[QTextCursor]:
-        found: list[QTextCursor] = []
-        block = self.document().firstBlock()
-        while block.isValid():
-            iterator = block.begin()
-            while not iterator.atEnd():
-                fragment = iterator.fragment()
-                if fragment.isValid() and fragment.charFormat().isImageFormat():
-                    cursor = self._cursor_for_image_at(fragment.position())
-                    if cursor is not None:
-                        found.append(cursor)
-                iterator += 1
-            block = block.next()
-        return found
-
-    def set_image_display_width(self, cursor: QTextCursor, width: int) -> None:
-        fmt = cursor.charFormat()
-        if not fmt.isImageFormat():
-            return
-        img_fmt = fmt.toImageFormat()
-        natural = _natural_image_size(img_fmt, self._natural_sizes)
-        if width <= 0:
-            if natural.width() > 0:
-                img_fmt.setWidth(natural.width())
-                img_fmt.setHeight(natural.height())
-            else:
-                img_fmt.setWidth(0)
-                img_fmt.setHeight(0)
-        else:
-            img_fmt.setWidth(width)
-            if natural.width() > 0 and natural.height() > 0:
-                img_fmt.setHeight(
-                    max(1, round(width * natural.height() / natural.width()))
-                )
-            else:
-                img_fmt.setHeight(0)
-        cursor.setCharFormat(img_fmt)
-        self.replace_preview_image_resources()
-
-    def apply_default_width_when_missing(
-        self, source_widths: list[int | None] | None = None
-    ) -> None:
-        for index, cursor in enumerate(self.iter_image_cursors()):
-            fmt = cursor.charFormat()
-            if not fmt.isImageFormat():
-                continue
-            if source_widths is not None:
-                if index < len(source_widths) and source_widths[index] is not None:
-                    continue
-            elif int(fmt.toImageFormat().width()) > 0:
-                continue
-            self.set_image_display_width(cursor, self.image_preview_width)
-
-    def replace_preview_image_resources(self) -> None:
-        """Keep original pixels in QTextDocument; HTML src stays original."""
-        doc = self.document()
-        viewport_width = self.viewport().width()
-        for cursor in self.iter_image_cursors():
-            fmt = cursor.charFormat()
-            if not fmt.isImageFormat():
-                continue
-            img_fmt = fmt.toImageFormat()
-            name = img_fmt.name()
-            if not name:
-                continue
-            display_width = int(img_fmt.width())
-            if display_width <= 0:
-                display_width = viewport_width or DEFAULT_IMAGE_PREVIEW_WIDTH
-            pixmap, natural = _read_preview_pixmap(name, display_width)
-            if natural.width() > 0:
-                self._natural_sizes[name] = QSize(natural)
-            if pixmap.isNull():
-                continue
-            urls = [QUrl(name)]
-            local = _image_source_path(name)
-            if local:
-                urls.append(QUrl.fromLocalFile(local))
-            for url in urls:
-                doc.addResource(QTextDocument.ResourceType.ImageResource, url, pixmap)
-        count = doc.characterCount()
-        if count > 0:
-            doc.markContentsDirty(0, count)
-
-    def _prompt_image_width(self, cursor: QTextCursor) -> None:
-        fmt = cursor.charFormat()
-        if not fmt.isImageFormat():
-            return
-        current = int(fmt.toImageFormat().width() or DEFAULT_IMAGE_PREVIEW_WIDTH)
-        width, ok = QInputDialog.getInt(
-            self,
-            "Ширина",
-            "Ширина (px):",
-            current,
-            _IMAGE_RESIZE_MIN,
-            8000,
-        )
-        if ok:
-            self.set_image_display_width(cursor, width)
-
-    def _cursor_for_image_at(self, position: int) -> QTextCursor | None:
-        cursor = QTextCursor(self.document())
-        cursor.setPosition(position)
-        cursor.setPosition(position + 1, QTextCursor.MoveMode.KeepAnchor)
-        if not cursor.charFormat().isImageFormat():
-            return None
-        return cursor
-
-    def _image_hit_at(self, view_pos: QPoint) -> _ImageHit | None:
-        doc_layout = self.document().documentLayout()
-        doc_pos = QPointF(
-            view_pos.x() + self.horizontalScrollBar().value(),
-            view_pos.y() + self.verticalScrollBar().value(),
-        )
-        block = self.document().firstBlock()
-        while block.isValid():
-            block_rect = doc_layout.blockBoundingRect(block)
-            layout = block.layout()
-            iterator = block.begin()
-            while not iterator.atEnd():
-                fragment = iterator.fragment()
-                fmt = fragment.charFormat()
-                if fragment.isValid() and fmt.isImageFormat() and layout is not None:
-                    img_fmt = fmt.toImageFormat()
-                    pos_in_block = fragment.position() - block.position()
-                    line = layout.lineForTextPosition(pos_in_block)
-                    if line.isValid():
-                        x = line.cursorToX(pos_in_block)
-                        if isinstance(x, tuple):
-                            x = x[0]
-                        natural = _natural_image_size(img_fmt, self._natural_sizes)
-                        width = img_fmt.width() or natural.width() or DEFAULT_IMAGE_PREVIEW_WIDTH
-                        height = img_fmt.height() or natural.height() or width
-                        rect = QRectF(
-                            block_rect.x() + line.x() + x,
-                            block_rect.y() + line.y(),
-                            width,
-                            height,
-                        )
-                        if rect.contains(doc_pos):
-                            view_rect = QRect(
-                                int(rect.x() - self.horizontalScrollBar().value()),
-                                int(rect.y() - self.verticalScrollBar().value()),
-                                int(rect.width()),
-                                int(rect.height()),
-                            )
-                            cursor = self._cursor_for_image_at(fragment.position())
-                            if cursor is not None:
-                                return _ImageHit(cursor, view_rect, fragment.position())
-                iterator += 1
-            block = block.next()
+    if not rows:
         return None
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(0, 4, 0, 0)
+    browser = QTextBrowser()
+    browser.setOpenExternalLinks(True)
+    browser.setOpenLinks(True)
+    order = {"newest_first": True}
 
-    @staticmethod
-    def _near_br_corner(view_rect: QRect, pos: QPoint) -> bool:
-        handle = QRect(
-            view_rect.right() - _IMAGE_CORNER_HIT,
-            view_rect.bottom() - _IMAGE_CORNER_HIT,
-            _IMAGE_CORNER_HIT + 8,
-            _IMAGE_CORNER_HIT + 8,
-        )
-        return handle.contains(pos)
+    def paint() -> None:
+        shown = rows if order["newest_first"] else list(reversed(rows))
+        browser.setHtml(render_history_html(shown, files_dir=files_dir))
+        button.setText("Сначала старые" if order["newest_first"] else "Сначала новые")
 
+    def toggle() -> None:
+        order["newest_first"] = not order["newest_first"]
+        paint()
 
-# Local toolbar QSS: do not inherit app teal toolbutton styles so checked/hover
-# stay visible (native-like). Applied only on this dialog's toolbar.
-_RICH_TOOLBAR_QSS = """
-QToolBar {
-    background: palette(window);
-    border: none;
-    spacing: 4px;
-    padding: 4px;
-}
-QToolBar QToolButton {
-    background: transparent;
-    color: palette(window-text);
-    border: 1px solid transparent;
-    border-radius: 3px;
-    padding: 4px 8px;
-}
-QToolBar QToolButton:hover {
-    background: palette(midlight);
-    border-color: palette(mid);
-}
-QToolBar QToolButton:pressed {
-    background: palette(mid);
-}
-QToolBar QToolButton:checked {
-    background: palette(highlight);
-    color: palette(highlighted-text);
-    border-color: palette(dark);
-}
-QToolBar QToolButton:checked:hover {
-    background: palette(highlight);
-}
-"""
-
-
-class RichTextEditDialog(QDialog):
-    """Modal rich-text editor for description/comment HTML fields."""
-
-    def __init__(
-        self,
-        parent=None,
-        *,
-        title: str = "Редактор",
-        html: str = "",
-        image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
-        source_files_dir: Path | None = None,
-        show_source_files_button: bool = False,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.WindowTitleHint
-            | Qt.WindowType.WindowSystemMenuHint
-            | Qt.WindowType.WindowMinMaxButtonsHint
-            | Qt.WindowType.WindowCloseButtonHint
-        )
-        self.setMinimumSize(676, 468)
-        main = _ancestor_main_window(parent)
-        if main is not None:
-            self.setGeometry(main.geometry())
-        # Isolate dialog from app QSS so toolbar checked/hover are reliable.
-        self.setStyleSheet("")
-        layout = QVBoxLayout(self)
-        self._source_files_dir = source_files_dir
-        self.source_files_button: QPushButton | None = None
-
-        toolbar = QToolBar()
-        toolbar.setStyleSheet(_RICH_TOOLBAR_QSS)
-        self.editor = _LinkAwareTextEdit()
-        self.editor.setAcceptRichText(True)
-        self.editor.image_preview_width = image_preview_width
-        if html:
-            self.editor.setHtml(html)
-            self.editor.apply_default_width_when_missing(source_image_widths(html))
-            self.editor.replace_preview_image_resources()
-
-        self._act_bold = QAction("Ж", self)
-        self._act_bold.setCheckable(True)
-        self._act_bold.setShortcut(QKeySequence.StandardKey.Bold)
-        self._act_bold.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._act_bold.triggered.connect(self._toggle_bold)
-        self._act_italic = QAction("К", self)
-        self._act_italic.setCheckable(True)
-        self._act_italic.setShortcut(QKeySequence.StandardKey.Italic)
-        self._act_italic.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._act_italic.triggered.connect(self._toggle_italic)
-        self._act_underline = QAction("Ч", self)
-        self._act_underline.setCheckable(True)
-        self._act_underline.setShortcut(QKeySequence.StandardKey.Underline)
-        self._act_underline.setShortcutContext(
-            Qt.ShortcutContext.WidgetWithChildrenShortcut
-        )
-        self._act_underline.triggered.connect(self._toggle_underline)
-        self._act_bullet = QAction("•", self)
-        self._act_bullet.setCheckable(True)
-        self._act_bullet.setToolTip("Маркированный список")
-        self._act_bullet.triggered.connect(self._toggle_bullet_list)
-        self._act_numbered = QAction("1.", self)
-        self._act_numbered.setCheckable(True)
-        self._act_numbered.setToolTip("Нумерованный список")
-        self._act_numbered.triggered.connect(self._toggle_numbered_list)
-        self._act_link = QAction("Ссылка", self)
-        self._act_link.setCheckable(False)
-        self._act_link.triggered.connect(self._insert_link)
-        self._act_image = QAction("Рис.", self)
-        self._act_image.setCheckable(False)
-        self._act_image.setToolTip("Вставить изображение")
-        self._act_image.triggered.connect(self._insert_image)
-        toolbar.addAction(self._act_bold)
-        toolbar.addAction(self._act_italic)
-        toolbar.addAction(self._act_underline)
-        toolbar.addAction(self._act_bullet)
-        toolbar.addAction(self._act_numbered)
-        toolbar.addAction(self._act_link)
-        toolbar.addAction(self._act_image)
-        self.addAction(self._act_bold)
-        self.addAction(self._act_italic)
-        self.addAction(self._act_underline)
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.addWidget(toolbar, 1)
-        if show_source_files_button:
-            btn = QPushButton("Файлы")
-            btn.setToolTip("Открыть папку файлов источника")
-            btn.setEnabled(source_files_present(source_files_dir))
-            btn.clicked.connect(self._open_source_files)
-            header.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
-            self.source_files_button = btn
-        layout.addLayout(header)
-        layout.addWidget(self.editor)
-
-        self.editor.currentCharFormatChanged.connect(self._sync_format_actions)
-        self.editor.cursorPositionChanged.connect(self._sync_format_actions)
-        self._sync_format_actions()
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def _sync_format_actions(self, *_args) -> None:
-        fmt = self.editor.currentCharFormat()
-        for action, checked in (
-            (self._act_bold, fmt.fontWeight() >= int(QFont.Weight.Bold)),
-            (self._act_italic, fmt.fontItalic()),
-            (self._act_underline, fmt.fontUnderline()),
-        ):
-            action.blockSignals(True)
-            action.setChecked(checked)
-            action.blockSignals(False)
-
-        lst = self.editor.textCursor().currentList()
-        style = lst.format().style() if lst is not None else None
-        for action, checked in (
-            (self._act_bullet, style == QTextListFormat.Style.ListDisc),
-            (self._act_numbered, style == QTextListFormat.Style.ListDecimal),
-        ):
-            action.blockSignals(True)
-            action.setChecked(checked)
-            action.blockSignals(False)
-
-    def _toggle_bold(self, checked: bool) -> None:
-        fmt = QTextCharFormat()
-        fmt.setFontWeight(
-            QFont.Weight.Bold if checked else QFont.Weight.Normal
-        )
-        self.editor.mergeCurrentCharFormat(fmt)
-
-    def _toggle_italic(self, checked: bool) -> None:
-        fmt = QTextCharFormat()
-        fmt.setFontItalic(checked)
-        self.editor.mergeCurrentCharFormat(fmt)
-
-    def _toggle_underline(self, checked: bool) -> None:
-        fmt = QTextCharFormat()
-        fmt.setFontUnderline(checked)
-        self.editor.mergeCurrentCharFormat(fmt)
-
-    def _toggle_bullet_list(self, checked: bool) -> None:
-        self._apply_list_style(
-            QTextListFormat.Style.ListDisc if checked else None
-        )
-
-    def _toggle_numbered_list(self, checked: bool) -> None:
-        self._apply_list_style(
-            QTextListFormat.Style.ListDecimal if checked else None
-        )
-
-    def _apply_list_style(self, style: QTextListFormat.Style | None) -> None:
-        cursor = self.editor.textCursor()
-        if style is not None:
-            cursor.createList(style)
-            self.editor.setTextCursor(cursor)
-        else:
-            self._remove_list_from_selection(cursor)
-        self._sync_format_actions()
-
-    def _remove_list_from_selection(self, cursor: QTextCursor) -> None:
-        start = cursor.selectionStart()
-        end = cursor.selectionEnd()
-        cursor.beginEditBlock()
-        block = self.editor.document().findBlock(start)
-        while block.isValid() and block.position() <= end:
-            block_cursor = QTextCursor(block)
-            lst = block_cursor.currentList()
-            if lst is not None:
-                lst.remove(block)
-            next_block = block.next()
-            if not next_block.isValid() or next_block.position() > end:
-                break
-            block = next_block
-        cursor.endEditBlock()
-
-    def _insert_link(self) -> None:
-        url, ok = QInputDialog.getText(self, "Ссылка", "URL:")
-        if not ok or not url.strip():
-            return
-        cursor = self.editor.textCursor()
-        selected = cursor.selectedText() or url.strip()
-        fmt = QTextCharFormat()
-        fmt.setAnchor(True)
-        fmt.setAnchorHref(url.strip())
-        fmt.setForeground(QColor("#0d9488"))
-        fmt.setFontUnderline(True)
-        cursor.insertText(selected, fmt)
-
-    def _insert_image(self) -> None:
-        path, _filter = QFileDialog.getOpenFileName(
-            self,
-            "Изображение",
-            "",
-            "Изображения (*.png *.jpg *.jpeg *.gif *.webp)",
-        )
-        if path:
-            self.insert_image_from_path(path)
-
-    def _open_source_files(self) -> None:
-        if self._source_files_dir is None:
-            return
-        try:
-            open_target(str(self._source_files_dir))
-        except PlatformOpenError as exc:
-            QMessageBox.warning(self, "Файлы", str(exc))
-
-    def insert_image_from_path(self, path: str) -> bool:
-        """Insert a magic-validated image as a data URI (files are written on save)."""
-        try:
-            data = Path(path).read_bytes()
-        except OSError as exc:
-            QMessageBox.warning(self, "Ошибка", f"Не удалось прочитать файл:\n{exc}")
-            return False
-        ext = sniff_image(data)
-        if ext is None:
-            QMessageBox.warning(self, "Ошибка", "Неподдерживаемый формат изображения")
-            return False
-        mime = {
-            "png": "image/png",
-            "jpeg": "image/jpeg",
-            "gif": "image/gif",
-            "webp": "image/webp",
-        }[ext]
-        self.editor.textCursor().insertHtml(
-            _data_uri_img_html(data, mime, width=self.editor.image_preview_width)
-        )
-        self.editor.replace_preview_image_resources()
-        return True
-
-    @property
-    def html(self) -> str:
-        return self.editor.toHtml()
-
-
-class HtmlEditRow(QWidget):
-    """Editable raw-HTML line + «…» button opening RichTextEditDialog."""
-
-    def __init__(
-        self,
-        parent=None,
-        *,
-        title: str = "Текст",
-        html: str = "",
-        image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
-        source_files_dir: Path | None = None,
-        show_source_files_button: bool = False,
-    ) -> None:
-        super().__init__(parent)
-        self._title = title
-        self._image_preview_width = image_preview_width
-        self.source_files_dir = source_files_dir
-        self.show_source_files_button = show_source_files_button
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.edit = QLineEdit(html or "")
-        self.edit.setPlaceholderText("HTML…")
-        btn = QPushButton("…")
-        btn.setObjectName("secondaryButton")
-        btn.setFixedWidth(36)
-        btn.setToolTip("Редактировать")
-        btn.clicked.connect(self._edit)
-        layout.addWidget(self.edit)
-        layout.addWidget(btn)
-
-    def _edit(self) -> None:
-        dialog = RichTextEditDialog(
-            self,
-            title=self._title,
-            html=self.edit.text(),
-            image_preview_width=self._image_preview_width,
-            source_files_dir=self.source_files_dir,
-            show_source_files_button=self.show_source_files_button,
-        )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.edit.setText(dialog.html)
-
-    @property
-    def html(self) -> str:
-        return self.edit.text()
-
-    @html.setter
-    def html(self, value: str) -> None:
-        self.edit.setText(value or "")
-
-
-# Backward-compatible alias
-HtmlPreviewRow = HtmlEditRow
+    layout.addWidget(browser, 1)
+    row = QHBoxLayout()
+    button = QPushButton()
+    button.setObjectName("secondaryButton")
+    button.clicked.connect(toggle)
+    row.addWidget(button)
+    row.addStretch()
+    layout.addLayout(row)
+    paint()
+    return page
 
 
 class TaskDialog(QDialog):
@@ -931,6 +202,7 @@ class TaskDialog(QDialog):
         self._on_delete_reminder = on_delete_reminder
         self._reminder_service = reminder_service
         self._on_reminders_changed = on_reminders_changed
+        self._history_files_dir = source_files_dir
         self.prepared_image_number: str | None = None
 
         layout = QVBoxLayout(self)
@@ -1143,27 +415,19 @@ class TaskDialog(QDialog):
         layout.addWidget(buttons)
 
     def _build_history_page(self, history_rows: list[dict[str, str]] | None) -> QWidget:
-        """Read-only «История» tab (newest first) for source-linked tasks."""
-        from taskmanager.domain.markdown_body import render_history_html
-
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        """Read-only «История» tab for source-linked tasks."""
         rows = history_rows or []
-        rendered = render_history_html(rows)
-        if not rendered:
-            hint = QLabel("История пуста. Обновите заявку из источника.")
-            hint.setStyleSheet("color: #64748b;")
-            hint.setWordWrap(True)
-            layout.addWidget(hint)
-            layout.addStretch()
+        page = history_browser_page(rows, files_dir=self._history_files_dir)
+        if page is not None:
             return page
-
-        browser = QTextBrowser()
-        browser.setOpenExternalLinks(True)
-        browser.setOpenLinks(True)
-        browser.setHtml(rendered)
-        layout.addWidget(browser)
-        return page
+        empty = QWidget()
+        layout = QVBoxLayout(empty)
+        hint = QLabel("История пуста. Обновите заявку из источника.")
+        hint.setStyleSheet("color: #64748b;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        layout.addStretch()
+        return empty
 
     def _on_template_toggled(self, checked: bool) -> None:
         if checked:

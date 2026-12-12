@@ -91,8 +91,14 @@ def preview_html(text: str, *, images_dir: Path | None = None) -> str:
     return html
 
 
-def render_history_html(rows: list[dict[str, str]]) -> str:
-    """Read-only «История» HTML: one header per row + rendered comment, newest first."""
+def render_history_html(
+    rows: list[dict[str, str]], *, files_dir: Path | None = None
+) -> str:
+    """Read-only «История» HTML, in the order of ``rows``.
+
+    Markdown images whose file is already in ``files_dir`` become local
+    pictures. A missing file stays as its name.
+    """
     if not rows:
         return ""
     parts: list[str] = []
@@ -104,10 +110,46 @@ def render_history_html(rows: list[dict[str, str]]) -> str:
         header = f"{date_text} — {user} — {status}"
         block = f"<p><b>{header}</b></p>"
         if comment:
-            block += render_markdown(comment)
+            block += _history_comment_html(comment, files_dir)
         block += "<hr>"
         parts.append(block)
     return "".join(parts)
+
+
+def _history_comment_html(comment: str, files_dir: Path | None) -> str:
+    rendered = render_markdown(comment)
+    return _rewrite_history_images(rendered, files_dir)
+
+
+def _history_image_path(files_dir: Path, src: str) -> Path | None:
+    raw = unquote(src).strip()
+    if not raw or "://" in raw or raw.startswith("data:"):
+        return None
+    name = raw.replace("\\", "/").split("/")[-1]
+    if not name or name in {".", ".."}:
+        return None
+    root = files_dir.resolve()
+    path = (root / name).resolve()
+    if path.parent != root:
+        return None
+    return path
+
+
+def _rewrite_history_images(rendered: str, files_dir: Path | None) -> str:
+    def repl(match: re.Match[str]) -> str:
+        src = match.group(2)
+        alt_match = re.search(r'\balt="([^"]*)"', match.group(0), re.IGNORECASE)
+        visible = alt_match.group(1) if alt_match and alt_match.group(1) else ""
+        if not visible:
+            visible = html.escape(unquote(src).replace("\\", "/").split("/")[-1] or src)
+        if files_dir is None:
+            return visible
+        path = _history_image_path(files_dir, src)
+        if path is None or not path.is_file():
+            return visible
+        return f"{match.group(1)}{path.as_uri()}{match.group(3)}"
+
+    return _IMG_SRC_RE.sub(repl, rendered)
 
 
 def toggle_task(text: str, index: int) -> str:

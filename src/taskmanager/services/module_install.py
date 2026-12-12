@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
+from taskmanager.infrastructure.abortable_http import TransferCancelled
 from taskmanager.infrastructure.github_http import (
     github_urlopen,
     wrap_github_url_error,
@@ -21,6 +22,12 @@ from taskmanager.services.source_protocol import SourceModuleError
 logger = logging.getLogger(__name__)
 
 USER_AGENT = "TaskManager-SourceModules"
+
+
+def _cancelled(exc: BaseException) -> SourceModuleError:
+    error = SourceModuleError("Загрузка отменена", cause=exc)
+    error.cancelled = True
+    return error
 
 
 @dataclass(frozen=True)
@@ -69,6 +76,8 @@ def _http_json(url: str) -> dict | list:
     try:
         with github_urlopen(req, timeout=60) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except TransferCancelled as exc:
+        raise _cancelled(exc) from exc
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:300]
         raise SourceModuleError(
@@ -124,6 +133,8 @@ def download_bytes(url: str) -> bytes:
     try:
         with github_urlopen(req, timeout=120) as resp:
             return resp.read()
+    except TransferCancelled as exc:
+        raise _cancelled(exc) from exc
     except urllib.error.HTTPError as exc:
         raise SourceModuleError(f"Скачивание не удалось ({exc.code})") from exc
     except urllib.error.URLError as exc:

@@ -25,6 +25,10 @@ PNG_HEX = PNG_1x1.hex()
 PNG_SHA256 = "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640"
 assert hashlib.sha256(PNG_1x1).hexdigest() == PNG_SHA256
 
+
+def _close_main_window_quietly(window) -> None:
+    window._close_without_quit = True
+
 # Tiny JPEG (magic FFD8FF); payload only needs to sniff as JPEG
 JPEG_BYTES = bytes.fromhex(
     "ffd8ffe000104a46494600010100000100010000ffdb0043000806060706050807070709"
@@ -382,7 +386,7 @@ def test_save_task_html_extracts_description_and_comment(tmp_path: Path, qtbot):
     repo = SqliteRepository(tmp_path / "ui.db")
     service = TaskService(repo, settings)
     window = MainWindow(service, settings, store)
-    qtbot.addWidget(window)
+    qtbot.addWidget(window, before_close_func=_close_main_window_quietly)
     project = service.create_project("P")
     task = service.create_task(
         CreateTaskRequest(
@@ -428,58 +432,6 @@ def test_existing_root_hash_file_left_in_place(tmp_path: Path):
     assert uri in new_html
 
 
-def test_editor_insert_image_from_path_uses_data_uri(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    png_path = tmp_path / "shot.png"
-    png_path.write_bytes(PNG_1x1)
-    dialog = RichTextEditDialog(title="Описание")
-    qtbot.addWidget(dialog)
-    assert dialog.insert_image_from_path(str(png_path))
-    html = dialog.html
-    assert "data:image/png;base64," in html
-    assert "<img" in html
-
-
-def test_editor_rejects_non_image_file(tmp_path: Path, qtbot, monkeypatch):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    junk = tmp_path / "x.bin"
-    junk.write_bytes(b"not-an-image" * 8)
-    dialog = RichTextEditDialog(title="Описание")
-    qtbot.addWidget(dialog)
-    monkeypatch.setattr(
-        "taskmanager.ui.dialogs.QMessageBox.warning", lambda *a, **k: None
-    )
-    assert dialog.insert_image_from_path(str(junk)) is False
-    assert "data:image" not in dialog.html
-
-
-def test_editor_paste_image_inserts_img(qtbot):
-    from PySide6.QtCore import QMimeData, Qt
-    from PySide6.QtGui import QColor, QImage
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    image = QImage(8, 8, QImage.Format.Format_RGB32)
-    image.fill(QColor(Qt.GlobalColor.red))
-    mime = QMimeData()
-    mime.setImageData(image)
-    dialog = RichTextEditDialog(title="Комментарий")
-    qtbot.addWidget(dialog)
-    dialog.editor.insertFromMimeData(mime)
-    html = dialog.html
-    assert "<img" in html.lower()
-
-
-def test_editor_open_does_not_extract_existing_hex(qtbot):
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    dialog = RichTextEditDialog(title="Описание", html=PNG_HEX)
-    qtbot.addWidget(dialog)
-    assert PNG_HEX in dialog.html
-    assert "file://" not in dialog.html
-
-
 def _img_width(html: str) -> int | None:
     import re
 
@@ -492,38 +444,6 @@ def _img_width(html: str) -> int | None:
     return None
 
 
-def test_editor_insert_image_uses_preview_width(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import DEFAULT_IMAGE_PREVIEW_WIDTH, RichTextEditDialog
-
-    png_path = tmp_path / "shot.png"
-    png_path.write_bytes(PNG_1x1)
-    dialog = RichTextEditDialog(title="Описание")
-    qtbot.addWidget(dialog)
-    assert dialog.insert_image_from_path(str(png_path))
-    width = _img_width(dialog.html)
-    assert width is not None
-    assert abs(width - DEFAULT_IMAGE_PREVIEW_WIDTH) <= 1
-
-
-def test_editor_paste_image_uses_data_uri_not_html(qtbot):
-    from PySide6.QtCore import QMimeData, Qt
-    from PySide6.QtGui import QColor, QImage
-    from taskmanager.ui.dialogs import DEFAULT_IMAGE_PREVIEW_WIDTH, RichTextEditDialog
-
-    image = QImage(8, 8, QImage.Format.Format_RGB32)
-    image.fill(QColor(Qt.GlobalColor.red))
-    mime = QMimeData()
-    mime.setImageData(image)
-    mime.setHtml("<p>clipboard-html-should-lose</p>")
-    dialog = RichTextEditDialog(title="Комментарий")
-    qtbot.addWidget(dialog)
-    dialog.editor.insertFromMimeData(mime)
-    html = dialog.html
-    assert "data:image" in html
-    assert "clipboard-html-should-lose" not in html
-    width = _img_width(html)
-    assert width is not None
-    assert abs(width - DEFAULT_IMAGE_PREVIEW_WIDTH) <= 1
 
 
 def test_save_pasted_image_writes_dot_images_and_file_uri(tmp_path: Path, qtbot):
@@ -540,7 +460,7 @@ def test_save_pasted_image_writes_dot_images_and_file_uri(tmp_path: Path, qtbot)
     repo = SqliteRepository(tmp_path / "ui.db")
     service = TaskService(repo, settings)
     window = MainWindow(service, settings, store)
-    qtbot.addWidget(window)
+    qtbot.addWidget(window, before_close_func=_close_main_window_quietly)
     project = service.create_project("P")
     task = service.create_task(
         CreateTaskRequest(
@@ -576,296 +496,4 @@ def test_extractor_keeps_existing_img_width(tmp_path: Path):
     assert names == [f"{PNG_SHA256}.png"]
     assert _img_width(new_html) == 240
 
-
-def _write_rgb_png(path: Path, width: int, height: int) -> None:
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QColor, QImage
-
-    image = QImage(width, height, QImage.Format.Format_RGB32)
-    image.fill(QColor(Qt.GlobalColor.blue))
-    assert image.save(str(path), "PNG")
-
-
-def _document_image_size(editor):
-    from PySide6.QtCore import QUrl
-    from PySide6.QtGui import QImage, QPixmap, QTextDocument
-
-    cursors = editor.iter_image_cursors()
-    assert cursors
-    fmt = cursors[0].charFormat().toImageFormat()
-    res = editor.document().resource(
-        QTextDocument.ResourceType.ImageResource,
-        QUrl(fmt.name()),
-    )
-    if isinstance(res, QPixmap):
-        return res.size()
-    if isinstance(res, QImage):
-        return res.size()
-    raise AssertionError(f"unexpected image resource {type(res)!r}: {res!r}")
-
-
-def test_editor_setHtml_preview_resource_keeps_original_file(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import DEFAULT_IMAGE_PREVIEW_WIDTH, RichTextEditDialog
-
-    png_path = tmp_path / ".images" / "shot.png"
-    png_path.parent.mkdir()
-    _write_rgb_png(png_path, 1600, 1200)
-    original = png_path.read_bytes()
-    uri = png_path.resolve().as_uri()
-    html = f'<p>shot</p><img src="{uri}" width="{DEFAULT_IMAGE_PREVIEW_WIDTH}">'
-    dialog = RichTextEditDialog(title="Описание", html=html)
-    qtbot.addWidget(dialog)
-    size = _document_image_size(dialog.editor)
-    assert size.width() == 1600
-    assert size.height() == 1200
-    saved = dialog.html
-    assert uri in saved or png_path.resolve().as_posix() in saved
-    assert "file://" in saved
-    assert png_path.read_bytes() == original
-
-
-def test_editor_paste_large_image_uses_preview_resource(qtbot):
-    from PySide6.QtCore import QMimeData, Qt
-    from PySide6.QtGui import QColor, QImage
-    from taskmanager.ui.dialogs import DEFAULT_IMAGE_PREVIEW_WIDTH, RichTextEditDialog
-
-    image = QImage(1400, 900, QImage.Format.Format_RGB32)
-    image.fill(QColor(Qt.GlobalColor.green))
-    mime = QMimeData()
-    mime.setImageData(image)
-    dialog = RichTextEditDialog(title="Комментарий")
-    qtbot.addWidget(dialog)
-    dialog.editor.insertFromMimeData(mime)
-    size = _document_image_size(dialog.editor)
-    assert size.width() == 1400
-    assert size.height() == 900
-    html = dialog.html
-    assert "data:image" in html
-    width = _img_width(html)
-    assert width is not None
-    assert abs(width - DEFAULT_IMAGE_PREVIEW_WIDTH) <= 1
-
-
-def test_editor_dialog_minmax_and_main_window_size(tmp_path: Path, qtbot):
-    from PySide6.QtCore import Qt
-    from taskmanager.infrastructure.sqlite_repo import SqliteRepository
-    from taskmanager.services.settings_service import SettingsStore
-    from taskmanager.ui.dialogs import RichTextEditDialog, TaskDialog
-    from taskmanager.ui.main_window import MainWindow
-
-    work = tmp_path / "work"
-    work.mkdir()
-    store = SettingsStore(tmp_path / "settings.json")
-    settings = Settings(work_dir=str(work))
-    store.save(settings)
-    repo = SqliteRepository(tmp_path / "ui.db")
-    service = TaskService(repo, settings)
-    window = MainWindow(service, settings, store)
-    qtbot.addWidget(window)
-    window.resize(960, 700)
-    task_dialog = TaskDialog(settings, window)
-    qtbot.addWidget(task_dialog)
-    dialog = RichTextEditDialog(task_dialog, title="Комментарий")
-    qtbot.addWidget(dialog)
-    flags = dialog.windowFlags()
-    assert flags & Qt.WindowType.WindowMinimizeButtonHint
-    assert flags & Qt.WindowType.WindowMaximizeButtonHint
-    assert abs(dialog.width() - window.width()) <= 40
-    assert abs(dialog.height() - window.height()) <= 40
-    repo.close()
-
-
-def test_editor_image_preset_writes_width(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import (
-        DEFAULT_IMAGE_PREVIEW_WIDTH,
-        SMALL_IMAGE_PREVIEW_WIDTH,
-        RichTextEditDialog,
-    )
-
-    png_path = tmp_path / "shot.png"
-    png_path.write_bytes(PNG_1x1)
-    dialog = RichTextEditDialog(title="Описание")
-    qtbot.addWidget(dialog)
-    assert dialog.insert_image_from_path(str(png_path))
-    cursors = list(dialog.editor.iter_image_cursors())
-    assert cursors
-    dialog.editor.set_image_display_width(cursors[0], SMALL_IMAGE_PREVIEW_WIDTH)
-    assert _img_width(dialog.html) == SMALL_IMAGE_PREVIEW_WIDTH
-    dialog.editor.set_image_display_width(cursors[0], DEFAULT_IMAGE_PREVIEW_WIDTH)
-    assert _img_width(dialog.html) == DEFAULT_IMAGE_PREVIEW_WIDTH
-
-
-def test_editor_insert_uses_settings_preview_width(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import SMALL_IMAGE_PREVIEW_WIDTH, RichTextEditDialog
-
-    png_path = tmp_path / "shot.png"
-    png_path.write_bytes(PNG_1x1)
-    dialog = RichTextEditDialog(
-        title="Описание", image_preview_width=SMALL_IMAGE_PREVIEW_WIDTH
-    )
-    qtbot.addWidget(dialog)
-    assert dialog.insert_image_from_path(str(png_path))
-    assert _img_width(dialog.html) == SMALL_IMAGE_PREVIEW_WIDTH
-
-
-def test_editor_open_applies_width_only_when_missing(tmp_path: Path, qtbot):
-    from taskmanager.ui.dialogs import (
-        DEFAULT_IMAGE_PREVIEW_WIDTH,
-        SMALL_IMAGE_PREVIEW_WIDTH,
-        RichTextEditDialog,
-    )
-
-    png_path = tmp_path / ".images" / "shot.png"
-    png_path.parent.mkdir()
-    _write_rgb_png(png_path, 800, 600)
-    uri = png_path.resolve().as_uri()
-    missing = RichTextEditDialog(
-        title="Описание",
-        html=f'<p>shot</p><img src="{uri}">',
-        image_preview_width=SMALL_IMAGE_PREVIEW_WIDTH,
-    )
-    qtbot.addWidget(missing)
-    assert _img_width(missing.html) == SMALL_IMAGE_PREVIEW_WIDTH
-    kept = RichTextEditDialog(
-        title="Описание",
-        html=f'<p>shot</p><img src="{uri}" width="320">',
-        image_preview_width=DEFAULT_IMAGE_PREVIEW_WIDTH,
-    )
-    qtbot.addWidget(kept)
-    assert _img_width(kept.html) == 320
-
-
-def test_editor_original_insert_uses_natural_width(tmp_path: Path, qtbot):
-    from taskmanager.services.settings_service import IMAGE_PREVIEW_ORIGINAL
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    png_path = tmp_path / "shot.png"
-    _write_rgb_png(png_path, 640, 480)
-    dialog = RichTextEditDialog(
-        title="Описание", image_preview_width=IMAGE_PREVIEW_ORIGINAL
-    )
-    qtbot.addWidget(dialog)
-    assert dialog.insert_image_from_path(str(png_path))
-    assert _img_width(dialog.html) == 640
-
-
-def _image_view_center(editor):
-    from PySide6.QtCore import QPoint
-
-    viewport = editor.viewport()
-    for y in range(0, max(viewport.height(), 1), 4):
-        for x in range(0, max(viewport.width(), 1), 4):
-            hit = editor._image_hit_at(QPoint(x, y))
-            if hit is not None:
-                return hit.view_rect.center()
-    raise AssertionError("no image in editor viewport")
-
-
-def _anchor_view_pos(editor):
-    from PySide6.QtCore import QPoint
-
-    viewport = editor.viewport()
-    for y in range(0, max(viewport.height(), 1), 4):
-        for x in range(0, max(viewport.width(), 1), 4):
-            pt = QPoint(x, y)
-            if editor.anchorAt(pt):
-                return pt
-    raise AssertionError("no anchor in editor viewport")
-
-
-def _ctrl_left_click(widget, pos) -> None:
-    from PySide6.QtCore import QEvent, QPointF, Qt
-    from PySide6.QtGui import QMouseEvent
-
-    local = QPointF(pos)
-    event = QMouseEvent(
-        QEvent.Type.MouseButtonPress,
-        local,
-        QPointF(widget.mapToGlobal(pos)),
-        Qt.MouseButton.LeftButton,
-        Qt.MouseButton.LeftButton,
-        Qt.KeyboardModifier.ControlModifier,
-    )
-    widget.mousePressEvent(event)
-
-
-def test_ctrl_click_image_opens_file_without_ld_library_path(
-    tmp_path: Path, qtbot, monkeypatch
-):
-    import sys
-
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    png_path = tmp_path / ".images" / "shot.png"
-    png_path.parent.mkdir()
-    _write_rgb_png(png_path, 80, 60)
-    uri = png_path.resolve().as_uri()
-    dialog = RichTextEditDialog(
-        title="Описание", html=f'<p>shot</p><img src="{uri}">'
-    )
-    qtbot.addWidget(dialog)
-    dialog.show()
-
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEIxxxxx/lib")
-    launched: list[tuple] = []
-
-    def fake_popen(cmd, *args, **kwargs):
-        launched.append((list(cmd), kwargs.get("env")))
-
-        class _Proc:
-            pass
-
-        return _Proc()
-
-    monkeypatch.setattr(
-        "taskmanager.infrastructure.platform_open.subprocess.Popen",
-        fake_popen,
-    )
-
-    _ctrl_left_click(dialog.editor, _image_view_center(dialog.editor))
-
-    assert launched
-    cmd, env = launched[0]
-    assert Path(cmd[1]).resolve() == png_path.resolve()
-    assert env is not None
-    assert "LD_LIBRARY_PATH" not in env
-
-
-def test_ctrl_click_without_target_logs_warning(qtbot, caplog):
-    import logging
-
-    from PySide6.QtCore import QPoint
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    dialog = RichTextEditDialog(title="Описание", html="<p>just text</p>")
-    qtbot.addWidget(dialog)
-    dialog.show()
-    caplog.set_level(logging.WARNING, logger="taskmanager.ui.dialogs")
-    _ctrl_left_click(dialog.editor, QPoint(12, 12))
-    assert "no href or image src" in caplog.text
-
-
-def test_ctrl_click_missing_file_logs_warning_and_shows_message(
-    qtbot, monkeypatch, caplog
-):
-    import logging
-
-    from taskmanager.ui.dialogs import RichTextEditDialog
-
-    dialog = RichTextEditDialog(
-        title="Описание",
-        html='<p><a href="file:///no/such/taskmanager/image.png">pic</a></p>',
-    )
-    qtbot.addWidget(dialog)
-    dialog.show()
-    shown: list = []
-    monkeypatch.setattr(
-        "taskmanager.ui.dialogs.QMessageBox.warning",
-        lambda *a, **k: shown.append((a, k)),
-    )
-    caplog.set_level(logging.WARNING, logger="taskmanager.ui.dialogs")
-    _ctrl_left_click(dialog.editor, _anchor_view_pos(dialog.editor))
-    assert shown
-    assert "failed to open" in caplog.text
 

@@ -29,7 +29,7 @@ The permanent first tab in **Режим выпадающего списка**, s
 _Avoid_: список заявок (as a tab label context is fine), таблица проекта
 
 **Вкладка заявки**:
-A closable detail tab in **Режим выпадающего списка** showing one task's pages (Описание / Комментарий / История / События / Ссылки / Файлы). The tab title is `№{number}` plus ` · {project name}` when that task's project differs from the one selected in the dropdown.
+A closable detail tab in **Режим выпадающего списка** showing one task's pages (Описание / Комментарий / История / Ссылки / Файлы / События). The tab title is `№{number}` plus ` · {project name}` when that task's project differs from the one selected in the dropdown. The tab menu item «Закрыть все» closes every such tab and leaves «Заявки»; a tab with unsaved edits asks before it closes, and «Отмена» stops the rest. The item is absent in **Режим вкладок**.
 _Avoid_: карточка заявки, страница заявки (as the entity), диалог заявки
 
 **Текущая заявка**:
@@ -37,11 +37,11 @@ In **Режим выпадающего списка**, the task whose **Вкла
 _Avoid_: выделенная заявка (only when a tab is focused), активная заявка
 
 **Несохранённые изменения**:
-Edits to Описание or Комментарий on a **Вкладка заявки** that are not yet saved. Marked with an asterisk ` *` in the tab title (`№123 *`), a «Сохранить»/«Отменить изменения» button state, and a Сохранить / Не сохранять / Отмена prompt on tab or window close. Saved with Ctrl+S.
+Edits to Описание or Комментарий on a **Вкладка заявки** that are not yet written. Opening the tab is not an edit: the baseline is the text the editor produced after loading, so the tab is not marked ` *` just by being opened, and nothing is written then. Описание of a Task with a source link is not part of these edits. Marked with an asterisk ` *` in the tab title (`№123 *`), a «Сохранить»/«Отменить изменения» button state, and a Сохранить / Не сохранять / Отмена prompt on tab or window close. Saved with Ctrl+S. The stored markdown is written on that save, on Import, and on Refresh from source.
 _Avoid_: грязная вкладка, модификация, черновик
 
 **Archive**:
-The inactive state of a task: status `archived`, with a physical folder move under the archive root as `{YYYY_MM}/{archive_project_folder}/{folder_name}` only when the task has a folder (`archive_project_folder` is the sanitized project name snapshotted at archive time; renaming the project later does not move archived folders). Archive can be browsed and a task **Restored** (returned to active).
+The inactive state of a task: status `archived`, with a physical folder move under the archive root as `{YYYY_MM}/{archive_project_folder}/{folder_name}` only when the task has a folder (`archive_project_folder` is the sanitized project name snapshotted at archive time; renaming the project later does not move archived folders). Archive can be browsed and a task **Restored** (returned to active). In **Режим выпадающего списка**, a double-click opens a read-only **Вкладка заявки**: text, links, and files can be viewed, with no edit or save controls and no «сначала верните» warning. In **Режим вкладок**, a double-click opens neither an editor nor a dialog. Events are removed when the task is archived, so that page is empty.
 _Avoid_: delete, trash, close
 
 **Template**:
@@ -49,7 +49,7 @@ A project-local folder whose contents are copied when creating a foldered task f
 _Avoid_: skeleton, scaffold, boilerplate
 
 **Link**:
-A named URL or filesystem path attached to a task and stored in SQLite.
+A named URL or filesystem path attached to a task and stored in SQLite. On the task tab, a double-click opens the target; a single click only selects the row. An active task can add, rename, and delete a link, and that change is stored at once.
 _Avoid_: shortcut, bookmark, reference
 
 **Связанная заявка**:
@@ -73,7 +73,7 @@ An optional date on a Task (no time of day) when the work should be done. Distin
 _Avoid_: reminder, event, deadline (as a separate entity)
 
 **Event** (событие):
-A calendar record (text, local date/time, repeat rule, optional Event color, optional sound file) that may be linked to a Task. The text is markdown without images, not HTML. Not Срок and not a notification toast; the Calendar window is where occurrences are browsed. The UI never says «серия» — delete is «Удалить событие»; snooze («Напомнить через») delays a ping and is not a second entity. If the Event has no sound file, the ping uses the melody from settings.
+A calendar record (text, local date/time, repeat rule, optional Event color, optional sound file) that may be linked to a Task. The text is markdown without images, not HTML. Not Срок and not a notification toast; the Calendar window is where occurrences are browsed. The UI never says «серия» — delete is «Удалить событие»; snooze («Напомнить через») delays a ping and is not a second entity. On the task tab the same question confirms deletion; with no row selected the page asks to choose an event. An archived task has no events and no buttons on that page. If the Event has no sound file, the ping uses the melody from settings.
 _Avoid_: reminder, серия, срок, toast, notification (the UI chrome), HTML
 
 **Сегодня**:
@@ -97,7 +97,7 @@ An optional `Notes.txt` in the task folder with a dated header, created only on 
 _Avoid_: memo, comment, description (task metadata)
 
 **Source file** (файл источника):
-A file of a Source item that, after download, lives in a dedicated folder inside the Task folder. Distinct from Link, Notes file, and inline images.
+A file of a Source item that, after download, lives in a dedicated folder inside the Task folder. On the task tab, a double-click opens that file with the default program; if there is none, the operator picks a program once for that file and the choice is not stored. «Открыть папку» opens the source-files folder. Distinct from Link, Notes file, and inline images.
 _Avoid_: attachment (as a Task field), Link, Notes file
 
 **Priority** (приоритет):
@@ -109,7 +109,7 @@ _Avoid_: severity, importance, rank, color
 _Avoid_: приоритет, цвет статуса, подсветка срока, Task Color
 
 **Description** (описание):
-The Task's markdown body. On Import or Refresh from source it may be wholly replaced from a Source item.
+The Task's markdown body. On Import or Refresh from source it may be wholly replaced from a Source item. On a **Вкладка заявки**, Описание of a Task with a source link is read-only: the text can be selected and copied, and the operator's notes stay in Comment. A Task without a source link still edits Описание there. The stored markdown changes on an explicit save, on Import, and on Refresh from source — not when the tab opens.
 _Avoid_: comment, HTML
 
 **Comment** (комментарий):
@@ -161,7 +161,7 @@ A manual overwrite of the mapped Task fields from the Source item. Comment is ne
 _Avoid_: sync, pull all
 
 **История**:
-Последовательность событий элемента источника (дата, имя пользователя, статус, комментарий) из отдельного endpoint модуля (`GET /api/workcheck/{npp}/` для razr), снимаемая в таблицу `task_history` при Импорте и «Обновить из источника», новые сверху. Показывается read-only на вкладке «История» в диалоге заявки только у заявок с источником; не живёт в тексте заявки и не подгружается в фоне.
+Последовательность событий элемента источника (дата, имя пользователя, статус, комментарий), снимаемая при Импорте и «Обновить из источника». По умолчанию новые сверху; кнопка на странице переключает на старые сверху и не переписывает снимок. Картинка комментария Okdesk называется как файл в папке файлов источника: если файл уже скачан, страница его показывает, иначе видно имя. Страница только для просмотра и только у заявки с источником.
 _Avoid_: журнал, лог, изменения, аудит, комментарий
 
 **Заметки версии**:

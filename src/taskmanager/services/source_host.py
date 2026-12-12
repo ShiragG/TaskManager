@@ -30,6 +30,7 @@ from taskmanager.services.settings_service import Settings, SourceModuleConfig
 from taskmanager.services.source_protocol import (
     AUTH_PASSWORD,
     AUTH_TOKEN,
+    SourceCancelled,
     SourceDraft,
     SourceListPage,
     SourceModule,
@@ -45,6 +46,21 @@ from taskmanager.services.task_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_cancelled(exc: BaseException) -> bool:
+    if getattr(exc, "cancelled", False):
+        return True
+    cause = getattr(exc, "cause", None)
+    if isinstance(cause, BaseException) and getattr(cause, "cancelled", False):
+        return True
+    nested = exc.__cause__
+    return isinstance(nested, BaseException) and getattr(nested, "cancelled", False)
+
+
+def _raise_if_cancelled(exc: BaseException) -> None:
+    if _is_cancelled(exc):
+        raise SourceCancelled(str(exc), cause=exc) from exc
 
 
 @dataclass
@@ -476,9 +492,11 @@ class SourceHost:
                     len(priorities),
                 )
             except SourceModuleError as exc:
+                _raise_if_cancelled(exc)
                 logger.warning("catalog refresh failed module=%s: %s", mid, exc)
                 self._catalogs[mid] = ModuleCatalogCache(error=str(exc))
             except Exception as exc:
+                _raise_if_cancelled(exc)
                 logger.exception("catalog refresh failed module=%s", mid)
                 self._catalogs[mid] = ModuleCatalogCache(error=str(exc))
 
@@ -502,9 +520,11 @@ class SourceHost:
         module = self.configure_module(module_id)
         try:
             result = module.list_items(page=page, status_filters=status_filters)
-        except SourceModuleError:
+        except SourceModuleError as exc:
+            _raise_if_cancelled(exc)
             raise
         except Exception as exc:
+            _raise_if_cancelled(exc)
             logger.exception("list_items failed module=%s", module_id)
             raise SourceModuleError(str(exc), cause=exc) from exc
         logger.debug(
@@ -520,9 +540,11 @@ class SourceHost:
         module = self.configure_module(module_id)
         try:
             draft = module.get_item(external_id)
-        except SourceModuleError:
+        except SourceModuleError as exc:
+            _raise_if_cancelled(exc)
             raise
         except Exception as exc:
+            _raise_if_cancelled(exc)
             logger.exception("get_item failed module=%s id=%s", module_id, external_id)
             raise SourceModuleError(str(exc), cause=exc) from exc
         logger.debug(
@@ -556,9 +578,11 @@ class SourceHost:
                 str(dest_dir),
                 existing_names=existing_names,
             )
-        except SourceModuleError:
+        except SourceModuleError as exc:
+            _raise_if_cancelled(exc)
             raise
         except Exception as exc:
+            _raise_if_cancelled(exc)
             logger.exception(
                 "download_files failed module=%s id=%s", module_id, external_id
             )
@@ -570,6 +594,20 @@ class SourceHost:
             len(saved),
         )
         return saved
+
+    def abort(self) -> None:
+        """Close the socket of whichever loaded module is in a request."""
+        for loaded in self._by_id.values():
+            module = loaded.module
+            abort = getattr(module, "abort", None)
+            if not callable(abort):
+                continue
+            try:
+                abort()
+            except Exception:
+                logger.exception(
+                    "source abort failed module=%s", loaded.config.module_id
+                )
 
     def install_from_github(
         self, github_repo: str, *, module_id: str | None = None, enabled: bool | None = None
@@ -716,7 +754,7 @@ class SourceHost:
         date_end=None,
         hidden: bool = False,
         extra_links: list[tuple[str, str]] | None = None,
-        description_html: str | None = None,
+        description: str | None = None,
         priority: int | None = None,
         number: str | None = None,
         links: list[tuple[str, str]] | None = None,
@@ -727,11 +765,7 @@ class SourceHost:
             draft.source_label
             or (loaded.manifest.display_name if loaded.manifest else module_id)
         )
-        desc = (
-            description_html
-            if description_html is not None
-            else (draft.description or "")
-        )
+        desc = description if description is not None else (draft.description or "")
         link_pairs = list(links) if links is not None else list(draft.links)
         if extra_links:
             link_pairs.extend(extra_links)

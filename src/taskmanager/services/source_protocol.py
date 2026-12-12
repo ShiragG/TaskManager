@@ -102,6 +102,16 @@ class SourceModuleError(Exception):
         self.cause = cause
 
 
+class SourceCancelled(SourceModuleError):
+    """The operator cancelled the request; the current socket was closed."""
+
+    def __init__(
+        self, message: str = "Запрос отменён", *, cause: BaseException | None = None
+    ) -> None:
+        super().__init__(message, cause=cause)
+        self.cancelled = True
+
+
 @runtime_checkable
 class SourceModule(Protocol):
     """Surface expected from a loaded plugin class instance."""
