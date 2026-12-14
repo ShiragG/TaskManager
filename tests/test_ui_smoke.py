@@ -2243,7 +2243,7 @@ def test_open_task_by_number_module_preview(app_env, monkeypatch):
         def enabled_modules(self):
             return [_Loaded()]
 
-        def get_item(self, module_id, external_id):
+        def get_item(self, module_id, external_id, *, run_network=None):
             return SourceDraft(
                 external_id="777", number="777", description="**текст**", priority=5
             )
@@ -2257,6 +2257,73 @@ def test_open_task_by_number_module_preview(app_env, monkeypatch):
     )
     window.open_task_by_number("777")
     assert previewed == [("razr", "777")]
+
+
+def test_open_task_by_number_picks_one_source_module(app_env, monkeypatch):
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+
+    from taskmanager.services.source_protocol import SourceDraft, SourceModuleError
+
+    window, service = app_env
+    service.create_project("P")
+    calls: list[str] = []
+
+    class _Host:
+        def enabled_modules(self):
+            return [
+                SimpleNamespace(
+                    config=SimpleNamespace(module_id="razr", display_name="Razr")
+                ),
+                SimpleNamespace(
+                    config=SimpleNamespace(module_id="okdesk", display_name="")
+                ),
+            ]
+
+        def get_item(self, module_id, external_id, *, run_network=None):
+            calls.append(module_id)
+            if module_id != "okdesk":
+                raise SourceModuleError("не этот")
+            return SourceDraft(
+                external_id="777", number="777", description="текст", priority=5
+            )
+
+    window.source_host = _Host()
+    previewed: list[str] = []
+    asked: list[tuple] = []
+    monkeypatch.setattr(
+        window,
+        "_preview_source_item",
+        lambda mid, draft: previewed.append(mid),
+    )
+
+    def _choose_okdesk(*args, **kwargs):
+        asked.append(args)
+        return ("okdesk", True)
+
+    monkeypatch.setattr(QInputDialog, "getItem", _choose_okdesk)
+    window.open_task_by_number("777")
+    assert calls == ["okdesk"]
+    assert previewed == ["okdesk"]
+    assert asked[0][1] == "Где искать заявку?"
+    assert list(asked[0][3]) == ["Razr", "okdesk"]
+
+    calls.clear()
+    msgs: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *a, **k: msgs.append(a[2])
+    )
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: ("Razr", True))
+    window.open_task_by_number("777")
+    assert calls == ["razr"]
+    assert msgs and "не найдена" in msgs[0]
+
+    calls.clear()
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: ("", False))
+    window.open_task_by_number("777")
+    assert calls == []
+    assert previewed == ["okdesk"]
 
 
 def test_open_task_by_number_not_found_message(app_env, monkeypatch):
@@ -2277,7 +2344,7 @@ def test_open_task_by_number_not_found_message(app_env, monkeypatch):
         def enabled_modules(self):
             return [_Loaded()]
 
-        def get_item(self, module_id, external_id):
+        def get_item(self, module_id, external_id, *, run_network=None):
             raise SourceModuleError("не найдено")
 
     window.source_host = _Host()
@@ -2426,16 +2493,18 @@ def test_task_detail_tab_history_for_source_task(app_env, qtbot):
     widget, inner = _detail_inner_tabs(window, 1)
     history_index = 2
     assert inner.tabText(history_index) == "История"
-    from PySide6.QtWidgets import QTextBrowser
+    from PySide6.QtWidgets import QTextEdit
 
-    browser = inner.widget(history_index).findChild(QTextBrowser)
+    browser = inner.widget(history_index).findChild(QTextEdit)
     assert browser is not None
+    assert browser.isReadOnly()
+    assert browser.image_preview_width == window.settings.image_preview_width
     assert "Иванов" in browser.toPlainText()
     assert "В работе" in browser.toPlainText()
 
 
 def test_history_order_button_flips_without_rewriting(app_env, qtbot):
-    from PySide6.QtWidgets import QPushButton, QTextBrowser
+    from PySide6.QtWidgets import QPushButton, QTextEdit
 
     from taskmanager.services.settings_service import PROJECT_DISPLAY_DROPDOWN
 
@@ -2465,7 +2534,7 @@ def test_history_order_button_flips_without_rewriting(app_env, qtbot):
     _widget, inner = _detail_inner_tabs(window, 1)
     assert [inner.tabText(i) for i in range(inner.count())][-1] == "События"
     page = inner.widget(2)
-    browser = page.findChild(QTextBrowser)
+    browser = page.findChild(QTextEdit)
     button = page.findChild(QPushButton)
     assert browser is not None and button is not None
     assert button.text() == "Сначала старые"
@@ -2949,10 +3018,12 @@ def test_opening_tab_does_not_mark_dirty_or_write(app_env, qtbot):
 
 
 def test_source_description_is_readonly_and_copyable(app_env, qtbot):
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QTextCursor
-    from PySide6.QtWidgets import QApplication, QPushButton, QTextBrowser
+    from PySide6.QtWidgets import QApplication, QPushButton
 
     from taskmanager.ui.main_window import _EmbeddedFieldEditor
+    from taskmanager.ui.markdown_editor import MarkdownEditor
 
     window, service = app_env
     project = service.create_project("P")
@@ -2971,15 +3042,36 @@ def test_source_description_is_readonly_and_copyable(app_env, qtbot):
     widget, inner = _detail_inner_tabs(window, 1)
     description = inner.widget(0)
     comment = inner.widget(1)
-    assert isinstance(description, QTextBrowser)
+    assert isinstance(description, MarkdownEditor)
+    assert description.text_edit.isReadOnly()
+    assert description.source_edit.isReadOnly()
+    assert not description.toolbar.isVisible()
+    assert description.mode_combo.isEnabled()
+    assert description.text_edit._open_task_callback is not None
     assert isinstance(comment, _EmbeddedFieldEditor)
     assert "Сохранить" not in {b.text() for b in description.findChildren(QPushButton)}
+    assert "Отменить изменения" not in {
+        b.text() for b in description.findChildren(QPushButton)
+    }
     assert not widget.is_dirty()
-    cursor = description.textCursor()
+    cursor = description.text_edit.textCursor()
     cursor.select(QTextCursor.SelectionType.Document)
-    description.setTextCursor(cursor)
-    description.copy()
+    description.text_edit.setTextCursor(cursor)
+    description.text_edit.copy()
     assert "текст источника" in QApplication.clipboard().text()
+
+    description.set_markdown_mode(True)
+    assert description.source_edit.toPlainText() == "текст источника"
+    source_cursor = description.source_edit.textCursor()
+    source_cursor.select(QTextCursor.SelectionType.Document)
+    description.source_edit.setTextCursor(source_cursor)
+    description.source_edit.copy()
+    assert QApplication.clipboard().text() == "текст источника"
+    qtbot.keyClick(description.source_edit, Qt.Key.Key_X)
+    assert description.source_edit.toPlainText() == "текст источника"
+    description.set_markdown_mode(False)
+    qtbot.keyClick(description.text_edit, Qt.Key.Key_Y)
+    assert description.markdown == "текст источника"
 
     comment.editor.set_markdown_mode(True)
     comment.editor.source_edit.setPlainText("новая заметка")

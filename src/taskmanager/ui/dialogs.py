@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextBrowser,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -45,8 +44,11 @@ from taskmanager.domain import (
     parse_workflow_status,
     priority_color_hex,
 )
-from taskmanager.services.settings_service import Settings
-from taskmanager.ui.markdown_editor import MarkdownEditRow
+from taskmanager.services.settings_service import (
+    DEFAULT_IMAGE_PREVIEW_WIDTH,
+    Settings,
+)
+from taskmanager.ui.markdown_editor import MarkdownEditRow, MarkdownTextEdit
 
 logger = logging.getLogger(__name__)
 
@@ -125,11 +127,16 @@ DirectoryDialog = ProjectDialog
 
 
 def history_browser_page(
-    rows: list[dict[str, str]], *, files_dir: Path | None = None
+    rows: list[dict[str, str]],
+    *,
+    files_dir: Path | None = None,
+    image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
 ) -> QWidget | None:
     """History list with a bottom-left order button. None when there are no rows.
 
     The button flips newest-first and oldest-first in the view only.
+    Pictures use the same read-only text view as a task body: preview width,
+    the on-screen size menu, and Ctrl+click. The text is not editable.
     """
     from taskmanager.domain.markdown_body import render_history_html
 
@@ -138,14 +145,15 @@ def history_browser_page(
     page = QWidget()
     layout = QVBoxLayout(page)
     layout.setContentsMargins(0, 4, 0, 0)
-    browser = QTextBrowser()
-    browser.setOpenExternalLinks(True)
-    browser.setOpenLinks(True)
+    browser = MarkdownTextEdit(None)
+    browser.setReadOnly(True)
+    browser.setPlaceholderText("")
+    browser.image_preview_width = image_preview_width
     order = {"newest_first": True}
 
     def paint() -> None:
         shown = rows if order["newest_first"] else list(reversed(rows))
-        browser.setHtml(render_history_html(shown, files_dir=files_dir))
+        browser.show_html(render_history_html(shown, files_dir=files_dir))
         button.setText("Сначала старые" if order["newest_first"] else "Сначала новые")
 
     def toggle() -> None:
@@ -417,7 +425,11 @@ class TaskDialog(QDialog):
     def _build_history_page(self, history_rows: list[dict[str, str]] | None) -> QWidget:
         """Read-only «История» tab for source-linked tasks."""
         rows = history_rows or []
-        page = history_browser_page(rows, files_dir=self._history_files_dir)
+        page = history_browser_page(
+            rows,
+            files_dir=self._history_files_dir,
+            image_preview_width=self._settings.image_preview_width,
+        )
         if page is not None:
             return page
         empty = QWidget()

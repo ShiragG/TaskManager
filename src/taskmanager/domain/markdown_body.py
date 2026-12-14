@@ -32,6 +32,15 @@ _IMG_SRC_RE = re.compile(
     r'(<img\b[^>]*?\bsrc=")([^"]+)(")',
     re.IGNORECASE,
 )
+_ANCHOR_RE = re.compile(
+    r'<a\s+href="([^"]*)"([^>]*)>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_RAW_HISTORY_IMG_RE = re.compile(r"<img\b[^>]*>?", re.IGNORECASE)
+_RAW_HISTORY_SRC_RE = re.compile(
+    r"""\bsrc\s*=\s*(['"])(.*?)\1""",
+    re.IGNORECASE,
+)
 _MD_SPECIAL_RE = re.compile(r"([\\`*_\[]|])")
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)\r\n]*\)")
 
@@ -97,7 +106,9 @@ def render_history_html(
     """Read-only «История» HTML, in the order of ``rows``.
 
     Markdown images whose file is already in ``files_dir`` become local
-    pictures. A missing file stays as its name.
+    pictures. A link to a file in that folder becomes a local address.
+    A missing file stays as its name. A leftover ``<img`` fragment
+    is not shown as markup.
     """
     if not rows:
         return ""
@@ -117,8 +128,38 @@ def render_history_html(
 
 
 def _history_comment_html(comment: str, files_dir: Path | None) -> str:
-    rendered = render_markdown(comment)
-    return _rewrite_history_images(rendered, files_dir)
+    rendered = render_markdown(_history_comment_markdown(comment))
+    rendered = _rewrite_history_images(rendered, files_dir)
+    return _rewrite_history_file_links(rendered, files_dir)
+
+
+def _history_comment_markdown(comment: str) -> str:
+    """Turn a raw ``<img>`` (or a cut-off tag) into a file-name image link."""
+
+    def repl(match: re.Match[str]) -> str:
+        src_match = _RAW_HISTORY_SRC_RE.search(match.group(0))
+        if src_match is None:
+            return ""
+        name = _history_image_name(src_match.group(2))
+        if not name:
+            return ""
+        return f"\n\n![{name}]({name})\n\n"
+
+    return _RAW_HISTORY_IMG_RE.sub(repl, comment)
+
+
+def _history_image_name(src: str) -> str:
+    raw = unquote(src).strip()
+    if not raw or raw.lower().startswith(("data:", "javascript:")):
+        return ""
+    path = raw.split("?", 1)[0].split("#", 1)[0]
+    if "://" in path:
+        path = path.split("://", 1)[1]
+        path = path.split("/", 1)[1] if "/" in path else ""
+    name = path.replace("\\", "/").split("/")[-1].strip()
+    if not name or name in {".", ".."} or any(ch in name for ch in '<>"\''):
+        return ""
+    return name
 
 
 def _history_image_path(files_dir: Path, src: str) -> Path | None:
@@ -150,6 +191,39 @@ def _rewrite_history_images(rendered: str, files_dir: Path | None) -> str:
         return f"{match.group(1)}{path.as_uri()}{match.group(3)}"
 
     return _IMG_SRC_RE.sub(repl, rendered)
+
+
+def _history_file_href(href: str) -> str:
+    """A comment-file name. An address with a scheme is left alone."""
+    raw = html.unescape(unquote(href)).strip()
+    if (
+        not raw
+        or "://" in raw
+        or raw.startswith(("#", "/", "mailto:", "tm-task:", "data:"))
+    ):
+        return ""
+    name = raw.replace("\\", "/").split("/")[-1].strip()
+    if not name or name in {".", ".."}:
+        return ""
+    return name
+
+
+def _rewrite_history_file_links(rendered: str, files_dir: Path | None) -> str:
+    """A file that is already saved becomes a local address. Otherwise, its name."""
+
+    def repl(match: re.Match[str]) -> str:
+        href = match.group(1)
+        if not _history_file_href(href):
+            return match.group(0)
+        label = re.sub(r"<[^>]+>", "", match.group(3)).strip()
+        if not label:
+            label = html.escape(_history_file_href(href))
+        path = _history_image_path(files_dir, href) if files_dir is not None else None
+        if path is None or not path.is_file():
+            return label
+        return f'<a href="{path.as_uri()}"{match.group(2)}>{match.group(3)}</a>'
+
+    return _ANCHOR_RE.sub(repl, rendered)
 
 
 def toggle_task(text: str, index: int) -> str:

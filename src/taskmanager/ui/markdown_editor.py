@@ -269,9 +269,13 @@ class MarkdownSourceEdit(QPlainTextEdit):
         self.setPlaceholderText("Markdown…")
 
     def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
+        if self.isReadOnly():
+            return False
         return _can_insert_mime(self._on_image, source, super().canInsertFromMimeData)
 
     def insertFromMimeData(self, source) -> None:  # noqa: N802
+        if self.isReadOnly():
+            return
         prepared = _prepare_paste(self._on_image, source)
         if prepared is None:
             return
@@ -317,9 +321,13 @@ class MarkdownTextEdit(QTextEdit):
             self._open_task_shortcut.activated.connect(self._open_task_for_selection)
 
     def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
+        if self.isReadOnly():
+            return False
         return _can_insert_mime(self._on_image, source, super().canInsertFromMimeData)
 
     def insertFromMimeData(self, source) -> None:  # noqa: N802
+        if self.isReadOnly():
+            return
         prepared = _prepare_paste(self._on_image, source)
         if prepared is None:
             return
@@ -336,6 +344,9 @@ class MarkdownTextEdit(QTextEdit):
         self.setTextCursor(restored)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self.isReadOnly():
+            super().keyPressEvent(event)
+            return
         if _handle_table_tab(self, event):
             return
         # Qt copies the list marker only. The checkbox is ordinary text, so a new
@@ -385,6 +396,15 @@ class MarkdownTextEdit(QTextEdit):
         self._press_pos = pos
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            href = self.anchorAt(event.position().toPoint())
+            if href and not href.startswith("tm-task:"):
+                self._open_link(href)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         pos = event.position().toPoint()
         if self._drag_resize is not None:
@@ -400,7 +420,7 @@ class MarkdownTextEdit(QTextEdit):
             self.viewport().setCursor(Qt.CursorShape.SizeFDiagCursor)
         elif hit is not None:
             self.viewport().unsetCursor()
-        elif self._checkbox_fragment_at(pos) is not None:
+        elif not self.isReadOnly() and self._checkbox_fragment_at(pos) is not None:
             self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.viewport().unsetCursor()
@@ -416,7 +436,8 @@ class MarkdownTextEdit(QTextEdit):
             super().mouseReleaseEvent(event)
             return
         if (
-            event.button() == Qt.MouseButton.LeftButton
+            not self.isReadOnly()
+            and event.button() == Qt.MouseButton.LeftButton
             and self._press_pos is not None
             and (pos - self._press_pos).manhattanLength() <= 4
             and self.toggle_checkbox_at(pos)
@@ -540,6 +561,12 @@ class MarkdownTextEdit(QTextEdit):
                     fill=fill,
                 )
             block = block.next()
+
+    def show_html(self, html_text: str) -> None:
+        """Replace the document with rendered HTML and size its pictures."""
+        self.setHtml(html_text)
+        _refresh_text_document(self)
+        self.apply_session_image_widths()
 
     def apply_session_image_widths(self) -> None:
         """Size every image from the session, or from the preview setting."""
@@ -734,7 +761,12 @@ class MarkdownTextEdit(QTextEdit):
 
 
 class MarkdownEditor(QWidget):
-    """Editable Text and Markdown views of one document (embeddable body)."""
+    """Text and Markdown views of one document (embeddable body).
+
+    ``read_only`` keeps both views selectable and hides the format bar.
+    Pictures, links, and opening a related task stay available. The text
+    itself is not edited, including task checkboxes.
+    """
 
     def __init__(
         self,
@@ -748,8 +780,10 @@ class MarkdownEditor(QWidget):
         image_preview_width: int = DEFAULT_IMAGE_PREVIEW_WIDTH,
         allow_images: bool = True,
         open_task: Callable[[str], None] | None = None,
+        read_only: bool = False,
     ) -> None:
         super().__init__(parent)
+        self._read_only = read_only
         self._allow_images = allow_images
         self._ensure_images_dir = ensure_images_dir
         self._images_dir = images_dir
@@ -855,6 +889,33 @@ class MarkdownEditor(QWidget):
         self.text_edit.cursorPositionChanged.connect(self._sync_format_actions)
         self.source_edit.cursorPositionChanged.connect(self._sync_format_actions)
         self._sync_format_actions()
+        if read_only:
+            self._apply_read_only()
+
+    def _apply_read_only(self) -> None:
+        """Hide formatting and stop both views from accepting edits."""
+        self.toolbar.hide()
+        self.heading_combo.setEnabled(False)
+        for action in self._format_actions():
+            action.setEnabled(False)
+        self.text_edit.setReadOnly(True)
+        self.source_edit.setReadOnly(True)
+
+    def _format_actions(self) -> tuple[QAction, ...]:
+        actions = (
+            self.bold_action,
+            self.italic_action,
+            self.strike_action,
+            self.code_action,
+            self.quote_action,
+            self.bullet_action,
+            self.numbered_action,
+            self.todo_action,
+            self.link_action,
+            self.image_action,
+            self.table_action,
+        )
+        return tuple(action for action in actions if action is not None)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -906,6 +967,8 @@ class MarkdownEditor(QWidget):
 
     def toggle_task_checkbox(self, index: int) -> bool:
         """Flip the ``index``-th task glyph in Text, or the marker in Markdown."""
+        if self._read_only:
+            return False
         if self._showing_source():
             from taskmanager.domain.markdown_body import toggle_task
 

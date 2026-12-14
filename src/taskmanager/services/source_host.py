@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import sqlite3
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 from taskmanager.domain import Task, clamp_priority
 from taskmanager.infrastructure.credential_crypto import (
@@ -61,6 +66,31 @@ def _is_cancelled(exc: BaseException) -> bool:
 def _raise_if_cancelled(exc: BaseException) -> None:
     if _is_cancelled(exc):
         raise SourceCancelled(str(exc), cause=exc) from exc
+
+
+_T = TypeVar("_T")
+
+
+def _call_network(
+    run_network: Callable[[Callable[[], _T]], _T] | None,
+    fn: Callable[[], _T],
+) -> _T:
+    """Run ``fn`` through the UI's worker, or inline when there is no worker.
+
+    Credentials, module setup and SQLite stay on the caller. ``fn`` is only the
+    socket call: the connection is opened on the window thread without
+    ``check_same_thread=False``.
+    """
+    if run_network is None:
+        return fn()
+    return run_network(fn)
+
+
+def _persist_error(exc: BaseException) -> ServiceError:
+    """A failed task write is not a broken status catalog."""
+    if isinstance(exc, ServiceError):
+        return exc
+    return ServiceError(str(exc))
 
 
 @dataclass
@@ -457,8 +487,18 @@ class SourceHost:
             return [], str(exc)
         return statuses, None
 
-    def refresh_catalogs(self, module_ids: list[str] | None = None) -> None:
-        """Fetch status/priority catalogs for enabled modules (session cache)."""
+    def refresh_catalogs(
+        self,
+        module_ids: list[str] | None = None,
+        *,
+        run_network: Callable | None = None,
+    ) -> None:
+        """Fetch status/priority catalogs for enabled modules (session cache).
+
+        ``run_network`` runs only ``list_statuses`` / ``list_priorities``.
+        A database error is not stored as «каталог недоступен»: that mark is
+        the status-catalog request itself failing.
+        """
         targets = module_ids
         if targets is None:
             targets = [
@@ -480,31 +520,53 @@ class SourceHost:
                 continue
             try:
                 module = self.configure_module(mid)
-                statuses = list(module.list_statuses())
-                priorities = list(module.list_priorities())
-                self._catalogs[mid] = ModuleCatalogCache(
-                    statuses=statuses, priorities=priorities, error=None
-                )
-                logger.debug(
-                    "catalogs refreshed module=%s statuses=%s priorities=%s",
-                    mid,
-                    len(statuses),
-                    len(priorities),
-                )
+            except sqlite3.Error:
+                raise
             except SourceModuleError as exc:
                 _raise_if_cancelled(exc)
                 logger.warning("catalog refresh failed module=%s: %s", mid, exc)
                 self._catalogs[mid] = ModuleCatalogCache(error=str(exc))
+                continue
             except Exception as exc:
                 _raise_if_cancelled(exc)
                 logger.exception("catalog refresh failed module=%s", mid)
                 self._catalogs[mid] = ModuleCatalogCache(error=str(exc))
+                continue
+
+            def fetch(module=module):
+                return list(module.list_statuses()), list(module.list_priorities())
+
+            try:
+                statuses, priorities = _call_network(run_network, fetch)
+            except sqlite3.Error:
+                raise
+            except SourceModuleError as exc:
+                _raise_if_cancelled(exc)
+                logger.warning("catalog refresh failed module=%s: %s", mid, exc)
+                self._catalogs[mid] = ModuleCatalogCache(error=str(exc))
+                continue
+            except Exception as exc:
+                _raise_if_cancelled(exc)
+                logger.exception("catalog refresh failed module=%s", mid)
+                self._catalogs[mid] = ModuleCatalogCache(error=str(exc))
+                continue
+            self._catalogs[mid] = ModuleCatalogCache(
+                statuses=statuses, priorities=priorities, error=None
+            )
+            logger.debug(
+                "catalogs refreshed module=%s statuses=%s priorities=%s",
+                mid,
+                len(statuses),
+                len(priorities),
+            )
 
     def list_items(
         self,
         module_id: str,
         page: int = 1,
         status_filters: list[str] | None = None,
+        *,
+        run_network: Callable | None = None,
     ) -> SourceListPage:
         cache = self._catalogs.get(module_id)
         if cache is not None and cache.error:
@@ -518,8 +580,12 @@ class SourceHost:
             status_filters if status_filters else [],
         )
         module = self.configure_module(module_id)
+
+        def fetch() -> SourceListPage:
+            return module.list_items(page=page, status_filters=status_filters)
+
         try:
-            result = module.list_items(page=page, status_filters=status_filters)
+            result = _call_network(run_network, fetch)
         except SourceModuleError as exc:
             _raise_if_cancelled(exc)
             raise
@@ -535,11 +601,21 @@ class SourceHost:
         )
         return result
 
-    def get_item(self, module_id: str, external_id: str) -> SourceDraft:
+    def get_item(
+        self,
+        module_id: str,
+        external_id: str,
+        *,
+        run_network: Callable | None = None,
+    ) -> SourceDraft:
         logger.debug("host get_item module=%s external_id=%s", module_id, external_id)
         module = self.configure_module(module_id)
+
+        def fetch() -> SourceDraft:
+            return module.get_item(external_id)
+
         try:
-            draft = module.get_item(external_id)
+            draft = _call_network(run_network, fetch)
         except SourceModuleError as exc:
             _raise_if_cancelled(exc)
             raise
@@ -563,6 +639,8 @@ class SourceHost:
         external_id: str,
         dest_dir: Path,
         existing_names: list[str] | None = None,
+        *,
+        run_network: Callable | None = None,
     ) -> list[str]:
         logger.debug(
             "host download_files module=%s external_id=%s dest=%s",
@@ -572,12 +650,16 @@ class SourceHost:
         )
         module = self.configure_module(module_id)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            saved = module.download_files(
+
+        def fetch() -> list[str]:
+            return module.download_files(
                 external_id,
                 str(dest_dir),
                 existing_names=existing_names,
             )
+
+        try:
+            saved = _call_network(run_network, fetch)
         except SourceModuleError as exc:
             _raise_if_cancelled(exc)
             raise
@@ -759,6 +841,7 @@ class SourceHost:
         number: str | None = None,
         links: list[tuple[str, str]] | None = None,
         reuse_folder: bool = False,
+        run_network: Callable | None = None,
     ) -> Task:
         loaded = self.get(module_id)
         label = (
@@ -796,6 +879,13 @@ class SourceHost:
         history = _history_to_dicts(draft)
         if history:
             self.repo.replace_history(task_id, history)
+        self._download_history_images(
+            module_id,
+            draft.external_id,
+            task_id,
+            run_network=run_network,
+        )
+        task = self.task_service.get_task(task_id)
         new_desc = apply_markdown_images_for_task(self.task_service, task_id, desc)
         new_comment = apply_markdown_images_for_task(
             self.task_service, task_id, comment
@@ -817,11 +907,20 @@ class SourceHost:
                 raise
         return task
 
-    def refresh_task_from_source(self, task_id: int) -> Task:
+    def refresh_task_from_source(
+        self,
+        task_id: int,
+        *,
+        run_network: Callable | None = None,
+    ) -> Task:
         task = self.task_service.get_task(task_id)
         if not task.source_module_id or not task.external_id:
             raise ServiceError("У заявки нет привязки к источнику")
-        draft = self.get_item(task.source_module_id, task.external_id)
+        draft = self.get_item(
+            task.source_module_id,
+            task.external_id,
+            run_network=run_network,
+        )
         by_name = {lnk.name: lnk.target for lnk in task.links}
         for name, target in draft.links:
             by_name[name] = target
@@ -834,33 +933,50 @@ class SourceHost:
             if name not in seen:
                 ordered.append((name, target))
 
-        description = apply_markdown_images_for_task(
-            self.task_service, task_id, draft.description or ""
-        )
-        keep_priority = self.settings.keep_priority_on_source_refresh
-        self.task_service.update_task(
-            task_id,
-            UpdateTaskRequest(
-                description=description,
-                priority=(
-                    None if keep_priority else clamp_priority(draft.priority)
+        try:
+            description = apply_markdown_images_for_task(
+                self.task_service, task_id, draft.description or ""
+            )
+            keep_priority = self.settings.keep_priority_on_source_refresh
+            self.task_service.update_task(
+                task_id,
+                UpdateTaskRequest(
+                    description=description,
+                    priority=(
+                        None if keep_priority else clamp_priority(draft.priority)
+                    ),
+                    links=ordered,
+                    source_status_id=draft.source_status_id or "",
+                    source_status_label=draft.source_status_label or "",
+                    # comment intentionally omitted
                 ),
-                links=ordered,
-                source_status_id=draft.source_status_id or "",
-                source_status_label=draft.source_status_label or "",
-                # comment intentionally omitted
-            ),
-        )
-        if draft.source_label:
-            refreshed = self.task_service.get_task(task_id)
-            refreshed.source_label = draft.source_label
-            self.repo.update_task(refreshed)
-        history = _history_to_dicts(draft)
-        if history:
-            self.repo.replace_history(task_id, history)
-        return self.task_service.get_task(task_id)
+            )
+            if draft.source_label:
+                refreshed = self.task_service.get_task(task_id)
+                refreshed.source_label = draft.source_label
+                self.repo.update_task(refreshed)
+            history = _history_to_dicts(draft)
+            if history:
+                self.repo.replace_history(task_id, history)
+            self._download_history_images(
+                task.source_module_id,
+                task.external_id,
+                task_id,
+                run_network=run_network,
+            )
+            return self.task_service.get_task(task_id)
+        except ServiceError:
+            raise
+        except Exception as exc:
+            raise _persist_error(exc) from exc
 
-    def download_task_files(self, task_id: int, *, create_folder_if_missing: bool = True) -> list[str]:
+    def download_task_files(
+        self,
+        task_id: int,
+        *,
+        create_folder_if_missing: bool = True,
+        run_network: Callable | None = None,
+    ) -> list[str]:
         task = self.task_service.get_task(task_id)
         if not task.source_module_id or not task.external_id:
             raise ServiceError("У заявки нет привязки к источнику")
@@ -874,10 +990,16 @@ class SourceHost:
             task.source_module_id,
             task.external_id,
             folder,
+            run_network=run_network,
         )
 
     def _download_into_source_files_dir(
-        self, module_id: str, external_id: str, task_folder: Path
+        self,
+        module_id: str,
+        external_id: str,
+        task_folder: Path,
+        *,
+        run_network: Callable | None = None,
     ) -> list[str]:
         dest = source_files_dir(task_folder)
         existing = existing_source_file_names(dest)
@@ -886,4 +1008,139 @@ class SourceHost:
             external_id,
             dest,
             existing_names=existing,
+            run_network=run_network,
         )
+
+    def _download_history_images(
+        self,
+        module_id: str,
+        external_id: str,
+        task_id: int,
+        *,
+        run_network: Callable | None = None,
+    ) -> None:
+        """Save comment pictures and other comment files.
+
+        Optional on the module. When the task has no folder, bytes go to a
+        temporary directory. A saved file creates the task folder without a
+        template and is moved into its files folder. Nothing saved leaves the
+        task without a folder. A failure or cancel does not undo the snapshot.
+        """
+        loaded = self.get(module_id)
+        module = loaded.module
+        if module is None:
+            return
+        method = getattr(module, "download_history_images", None)
+        if not callable(method):
+            return
+        try:
+            self.configure_module(module_id)
+        except sqlite3.Error:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "history images skipped module=%s id=%s: %s",
+                module_id,
+                external_id,
+                exc,
+            )
+            return
+        task = self.task_service.get_task(task_id)
+        if task.has_folder:
+            try:
+                folder = self.task_service.task_folder_path(task_id)
+            except sqlite3.Error:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "history images skipped module=%s id=%s: %s",
+                    module_id,
+                    external_id,
+                    exc,
+                )
+                return
+            self._fetch_history_files(
+                method,
+                module_id,
+                external_id,
+                source_files_dir(folder),
+                run_network=run_network,
+            )
+            return
+        with tempfile.TemporaryDirectory() as raw:
+            dest = Path(raw)
+            if not self._fetch_history_files(
+                method, module_id, external_id, dest, run_network=run_network
+            ):
+                return
+            self._adopt_history_files(task_id, dest, module_id, external_id)
+
+    def _fetch_history_files(
+        self,
+        method: Callable,
+        module_id: str,
+        external_id: str,
+        dest: Path,
+        *,
+        run_network: Callable | None = None,
+    ) -> bool:
+        """Download into ``dest``. True when at least one file is there."""
+        existing = existing_source_file_names(dest)
+
+        def fetch() -> list[str]:
+            saved = method(
+                external_id,
+                str(dest),
+                existing_names=existing,
+            )
+            return list(saved or [])
+
+        try:
+            _call_network(run_network, fetch)
+        except sqlite3.Error:
+            raise
+        except Exception as exc:
+            if _is_cancelled(exc):
+                logger.info(
+                    "history images cancelled module=%s id=%s",
+                    module_id,
+                    external_id,
+                )
+            else:
+                logger.warning(
+                    "history images failed module=%s id=%s: %s",
+                    module_id,
+                    external_id,
+                    exc,
+                )
+            return False
+        return any(path.is_file() for path in dest.iterdir()) if dest.is_dir() else False
+
+    def _adopt_history_files(
+        self,
+        task_id: int,
+        dest: Path,
+        module_id: str,
+        external_id: str,
+    ) -> None:
+        """Create the task folder without a template and move saved files into it."""
+        try:
+            folder = self.task_service.open_task_folder(task_id)
+            files_dir = source_files_dir(folder)
+            files_dir.mkdir(parents=True, exist_ok=True)
+            for path in list(dest.iterdir()):
+                if not path.is_file():
+                    continue
+                target = files_dir / path.name
+                if target.exists():
+                    continue
+                shutil.move(str(path), target)
+        except sqlite3.Error:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "history files left the snapshot without a folder module=%s id=%s: %s",
+                module_id,
+                external_id,
+                exc,
+            )

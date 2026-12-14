@@ -37,20 +37,37 @@ class _FakeHost:
     def enabled_modules(self):
         return ["fake"] if self._enabled else []
 
-    def refresh_task_from_source(self, task_id: int):
-        if self.on_refresh is not None:
-            self.on_refresh(task_id)
-        if task_id in self.fail_refresh:
-            raise RuntimeError("item down")
-        self.refresh_ids.append(task_id)
+    def refresh_task_from_source(self, task_id: int, *, run_network=None):
+        def work():
+            if self.on_refresh is not None:
+                self.on_refresh(task_id)
+            if task_id in self.fail_refresh:
+                raise RuntimeError("item down")
+            self.refresh_ids.append(task_id)
 
-    def download_task_files(self, task_id: int, *, create_folder_if_missing: bool = True):
-        if task_id in self.fail_download:
-            raise RuntimeError("download down")
-        self.download_ids.append(task_id)
-        return []
+        if run_network is None:
+            work()
+            return None
+        return run_network(work)
 
-    def refresh_catalogs(self, module_ids: list[str] | None = None) -> None:
+    def download_task_files(
+        self,
+        task_id: int,
+        *,
+        create_folder_if_missing: bool = True,
+        run_network=None,
+    ):
+        def work():
+            if task_id in self.fail_download:
+                raise RuntimeError("download down")
+            self.download_ids.append(task_id)
+            return []
+
+        if run_network is None:
+            return work()
+        return run_network(work)
+
+    def refresh_catalogs(self, module_ids: list[str] | None = None, *, run_network=None) -> None:
         self.catalogs_refreshed.append(list(module_ids or []))
 
     def catalog_error(self, module_id: str) -> str | None:
@@ -315,6 +332,32 @@ def test_item_error_continues_dead_module_skips_rest(bulk_env, monkeypatch):
     assert "Обновлено: 1" in summary
 
 
+def test_write_error_does_not_mark_catalog_dead(bulk_env, monkeypatch):
+    from taskmanager.services.task_service import ServiceError
+
+    window, service, host = bulk_env
+    project = service.create_project("P")
+    a1 = _sourced_task(service, project.id, "A1", module="mod_a")
+    a2 = _sourced_task(service, project.id, "A2", module="mod_a")
+    window.reload_projects()
+
+    def on_refresh(task_id: int) -> None:
+        if task_id == a1.id:
+            raise ServiceError("не удалось записать заявку")
+
+    host.on_refresh = on_refresh
+    _accept_confirm(monkeypatch, download=False)
+    texts = _capture_info(monkeypatch)
+    window.refresh_all_from_source()
+    assert a1.id not in host.refresh_ids
+    assert a2.id in host.refresh_ids
+    assert host.catalogs_refreshed == []
+    summary = texts[-1]
+    assert "не удалось записать заявку" in summary
+    assert "каталог" not in summary
+    assert "Обновлено: 1" in summary
+
+
 def test_no_source_host_message(bulk_env, monkeypatch):
     window, service, _host = bulk_env
     project = service.create_project("P")
@@ -411,7 +454,7 @@ def test_download_selected_source_files_multi(bulk_env, monkeypatch):
     window.reload_projects()
     _select_tasks(window, [t1.id, t2.id, local.id])
 
-    def fake_download(task_id: int, *, create_folder_if_missing: bool = True):
+    def fake_download(task_id: int, *, create_folder_if_missing: bool = True, run_network=None):
         host.download_ids.append(task_id)
         return [f"{task_id}.txt"]
 

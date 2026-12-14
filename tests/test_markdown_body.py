@@ -203,3 +203,54 @@ def test_history_html_shows_a_saved_picture_and_a_missing_name(tmp_path: Path):
     shown = render_history_html(rows, files_dir=tmp_path)
     assert (tmp_path / "shot.png").resolve().as_uri() in shown
     assert "Новый" in shown
+
+
+def test_history_html_links_a_saved_file_and_shows_a_missing_name(tmp_path: Path):
+    rows = [
+        {
+            "date": "1",
+            "user_name": "А",
+            "status_label": "",
+            "comment": (
+                "смотри\n\n[note.txt](note.txt)\n\n[gone.txt](gone.txt)\n\n"
+                "[сайт](https://example.com/a)"
+            ),
+        }
+    ]
+    missing = render_history_html(rows, files_dir=tmp_path)
+    assert "note.txt" in missing
+    assert "gone.txt" in missing
+    assert 'href="note.txt"' not in missing
+    assert 'href="gone.txt"' not in missing
+    assert "https://example.com/a" in missing
+    (tmp_path / "note.txt").write_text("hi", encoding="utf-8")
+    shown = render_history_html(rows, files_dir=tmp_path)
+    assert (tmp_path / "note.txt").resolve().as_uri() in shown
+    assert "gone.txt" in shown
+    assert 'href="gone.txt"' not in shown
+    assert "https://example.com/a" in shown
+
+
+def test_history_html_hides_a_raw_img_fragment(tmp_path: Path):
+    rows = [
+        {
+            "date": "1",
+            "user_name": "А",
+            "status_label": "",
+            "comment": (
+                'смотри <img src="https://static.okdesk.ru/shot.png?token=x"> '
+                "хвост <img"
+            ),
+        }
+    ]
+    missing = render_history_html(rows, files_dir=tmp_path)
+    assert "<img" not in missing
+    assert "&lt;img" not in missing
+    assert "shot.png" in missing
+    assert "смотри" in missing
+    assert "хвост" in missing
+    (tmp_path / "shot.png").write_bytes(b"png")
+    shown = render_history_html(rows, files_dir=tmp_path)
+    assert (tmp_path / "shot.png").resolve().as_uri() in shown
+    assert "token=" not in shown
+    assert "хвост" in shown

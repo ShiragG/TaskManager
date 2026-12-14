@@ -5,7 +5,11 @@ from PySide6.QtGui import QContextMenuEvent, QImage, QTextCursor
 from PySide6.QtWidgets import QApplication, QDialog
 
 from taskmanager.services.inline_images import IMAGES_DIR_NAME
-from taskmanager.ui.markdown_editor import MarkdownEditDialog, MarkdownTextEdit
+from taskmanager.ui.markdown_editor import (
+    MarkdownEditDialog,
+    MarkdownEditor,
+    MarkdownTextEdit,
+)
 
 
 PNG_1x1 = bytes.fromhex(
@@ -43,6 +47,76 @@ def test_text_mode_is_default_and_round_trips(qtbot):
     assert dialog.mode_combo.currentText() == "Текст"
     assert dialog.markdown == "черновик"
     assert "черновик" in dialog.text_edit.toPlainText()
+
+
+def test_read_only_editor_keeps_viewing_and_blocks_edits(qtbot, monkeypatch):
+    source = "- [ ] дело\n\n[сайт](https://example.com)\n\nномер 71281"
+    opened: list[str] = []
+    editor = MarkdownEditor(
+        markdown=source,
+        read_only=True,
+        open_task=opened.append,
+    )
+    qtbot.addWidget(editor)
+    editor.resize(676, 468)
+    editor.show()
+    QApplication.processEvents()
+    assert not editor.toolbar.isVisible()
+    assert editor.mode_combo.isEnabled()
+    assert editor.text_edit.isReadOnly()
+    assert editor.source_edit.isReadOnly()
+    assert not editor.bold_action.isEnabled()
+    assert not editor.link_action.isEnabled()
+    assert not editor.toggle_task_checkbox(0)
+    assert editor.markdown == source
+
+    fragment = None
+    block = editor.text_edit.document().begin()
+    while block.isValid() and fragment is None:
+        iterator = block.begin()
+        while not iterator.atEnd():
+            current = iterator.fragment()
+            if current.isValid() and "☐" in current.text():
+                fragment = current
+                break
+            iterator += 1
+        block = block.next()
+    assert fragment is not None
+    cursor = QTextCursor(editor.text_edit.document())
+    cursor.setPosition(fragment.position())
+    rect = editor.text_edit.cursorRect(cursor)
+    qtbot.mouseClick(
+        editor.text_edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=rect.center(),
+    )
+    assert editor.markdown == source
+    qtbot.keyClick(editor.text_edit, Qt.Key.Key_X)
+    assert editor.markdown == source
+
+    editor.set_markdown_mode(True)
+    assert editor.source_edit.toPlainText() == source
+    qtbot.keyClick(editor.source_edit, Qt.Key.Key_Y)
+    assert editor.source_edit.toPlainText() == source
+
+    editor.set_markdown_mode(False)
+    _select_word(editor.text_edit, "71281")
+    labels: list[str] = []
+
+    def fake_exec(_edit, menu, _pos):
+        labels.extend(action.text() for action in menu.actions() if action.text())
+
+    monkeypatch.setattr(MarkdownTextEdit, "_exec_menu", fake_exec)
+    editor.text_edit.contextMenuEvent(
+        QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse,
+            QPoint(8, 8),
+            editor.text_edit.mapToGlobal(QPoint(8, 8)),
+        )
+    )
+    assert "Открыть заявку" in labels
+    editor.text_edit._open_task_for_selection()
+    assert opened == ["71281"]
 
 
 def test_click_on_checkbox_flips_markdown(qtbot):
@@ -1089,6 +1163,42 @@ def test_corner_drag_resizes_one_image_down_to_40(tmp_path: Path, qtbot):
     assert "width" not in dialog.markdown
 
 
+def test_read_only_editor_still_sizes_and_opens_pictures_and_links(
+    tmp_path: Path, qtbot, monkeypatch
+):
+    images = _images_with(tmp_path, ("wide.png", 800, 400))
+    source = "![](.images/wide.png)\n\n[сайт](https://example.com/a)"
+    editor = MarkdownEditor(
+        markdown=source,
+        images_dir=images,
+        image_preview_width=240,
+        read_only=True,
+    )
+    qtbot.addWidget(editor)
+    editor.resize(676, 468)
+    editor.show()
+    QApplication.processEvents()
+    edit = editor.text_edit
+    assert edit.isReadOnly()
+    assert _image_display_sizes(edit) == [(240, 120)]
+    _choose_image_size(edit, "wide.png", "Средняя", monkeypatch)
+    assert _image_display_sizes(edit) == [(480, 240)]
+    assert editor.markdown == source
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        "taskmanager.ui.markdown_editor.open_target",
+        lambda target: opened.append(target),
+    )
+    qtbot.mouseDClick(
+        edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_anchor_point(edit, "https://example.com/a"),
+    )
+    assert opened == ["https://example.com/a"]
+    assert editor.markdown == source
+
+
 def test_ctrl_click_opens_the_image_file(tmp_path: Path, qtbot, monkeypatch):
     images = _images_with(tmp_path, ("wide.png", 800, 400))
     dialog = _shown_editor(
@@ -1111,6 +1221,142 @@ def test_ctrl_click_opens_the_image_file(tmp_path: Path, qtbot, monkeypatch):
     )
     assert opened == [str((images / "wide.png").resolve())]
     assert dialog.markdown.startswith("- [ ] дело")
+
+
+def test_history_view_sizes_a_source_file_and_opens_it(tmp_path: Path, qtbot, monkeypatch):
+    from taskmanager.ui.dialogs import history_browser_page
+
+    _write_rgb_png(tmp_path / "shot.png", 800, 400)
+    page = history_browser_page(
+        [
+            {
+                "date": "1",
+                "user_name": "А",
+                "status_label": "",
+                "comment": "есть ![shot.png](shot.png)\n\nнет ![gone.png](gone.png)",
+            }
+        ],
+        files_dir=tmp_path,
+        image_preview_width=240,
+    )
+    assert page is not None
+    qtbot.addWidget(page)
+    page.resize(900, 800)
+    page.show()
+    QApplication.processEvents()
+    edit = page.findChild(MarkdownTextEdit)
+    assert edit is not None
+    assert edit.isReadOnly()
+    assert edit.image_preview_width == 240
+    assert _image_display_sizes(edit) == [(240, 120)]
+    assert "gone.png" in edit.toPlainText()
+    plain = edit.toPlainText()
+    qtbot.keyClick(edit, Qt.Key.Key_X)
+    assert edit.toPlainText() == plain
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        "taskmanager.ui.markdown_editor.open_target",
+        lambda target: opened.append(target),
+    )
+    hit = _image_hit(edit, "shot.png")
+    qtbot.mouseClick(
+        edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.ControlModifier,
+        pos=hit.view_rect.center(),
+    )
+    assert opened == [str((tmp_path / "shot.png").resolve())]
+    _choose_image_size(edit, "shot.png", "Средняя", monkeypatch)
+    assert _image_display_sizes(edit) == [(480, 240)]
+
+
+def test_double_click_opens_a_link_while_editing(tmp_path: Path, qtbot, monkeypatch):
+    note = tmp_path / "note.txt"
+    note.write_text("hi", encoding="utf-8")
+    dialog = _shown_editor(
+        qtbot,
+        markdown="[сайт](https://example.com/a)\n\nфайл",
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(
+        "taskmanager.ui.markdown_editor.open_target",
+        lambda target: opened.append(target),
+    )
+    assert not dialog.text_edit.isReadOnly()
+    qtbot.mouseDClick(
+        dialog.text_edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_anchor_point(dialog.text_edit, "https://example.com/a"),
+    )
+    assert opened == ["https://example.com/a"]
+
+    opened.clear()
+    _select_word(dialog.text_edit, "файл")
+    dialog.apply_link(note.as_uri())
+    qtbot.mouseDClick(
+        dialog.text_edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_anchor_point(dialog.text_edit, note.as_uri()),
+    )
+    assert opened == [str(note.resolve())]
+
+
+def test_double_click_opens_a_history_file(tmp_path: Path, qtbot, monkeypatch):
+    from taskmanager.ui.dialogs import history_browser_page
+
+    note = tmp_path / "note.txt"
+    note.write_text("hi", encoding="utf-8")
+    page = history_browser_page(
+        [
+            {
+                "date": "1",
+                "user_name": "А",
+                "status_label": "",
+                "comment": "[note.txt](note.txt)",
+            }
+        ],
+        files_dir=tmp_path,
+    )
+    assert page is not None
+    qtbot.addWidget(page)
+    page.resize(640, 400)
+    page.show()
+    QApplication.processEvents()
+    edit = page.findChild(MarkdownTextEdit)
+    assert edit is not None
+    assert edit.isReadOnly()
+    opened: list[str] = []
+    monkeypatch.setattr(
+        "taskmanager.ui.markdown_editor.open_target",
+        lambda target: opened.append(target),
+    )
+    qtbot.mouseDClick(
+        edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_anchor_point(edit, "note.txt"),
+    )
+    assert opened == [str(note.resolve())]
+
+
+def test_double_click_does_not_open_a_task_checkbox(qtbot, monkeypatch):
+    edit = MarkdownTextEdit(None)
+    qtbot.addWidget(edit)
+    edit.resize(400, 200)
+    edit.show()
+    edit.show_html('<p><a href="tm-task:0">☐</a></p>')
+    QApplication.processEvents()
+    opened: list[str] = []
+    monkeypatch.setattr(
+        "taskmanager.ui.markdown_editor.open_target",
+        lambda target: opened.append(target),
+    )
+    qtbot.mouseDClick(
+        edit.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_anchor_point(edit, "tm-task:"),
+    )
+    assert opened == []
 
 
 def test_ctrl_click_opens_a_link_in_text_mode(tmp_path: Path, qtbot, monkeypatch):

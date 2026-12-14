@@ -451,10 +451,11 @@ class SourceImportDialog(QDialog):
         )
         self._loading = True
         try:
-            result = self._run_host(
-                lambda: self._host.list_items(
-                    module_id, page=page, status_filters=filters
-                )
+            result = self._host.list_items(
+                module_id,
+                page=page,
+                status_filters=filters,
+                run_network=self._run_host,
             )
         except SourceCancelled:
             self._loading = False
@@ -670,8 +671,10 @@ class SourceImportDialog(QDialog):
             external_id,
         )
         try:
-            draft = self._run_host(
-                lambda: self._host.get_item(module_id, external_id)
+            draft = self._host.get_item(
+                module_id,
+                external_id,
+                run_network=self._run_host,
             )
         except SourceCancelled:
             return

@@ -654,3 +654,230 @@ def test_status_catalog_disabled_module_and_cache(tmp_path: Path, monkeypatch):
     assert missing == []
     assert missing_error
     repo.close()
+
+
+def test_sqlite_stays_on_caller_when_network_runs_elsewhere(tmp_path: Path, monkeypatch):
+    import threading
+
+    from taskmanager.services.source_protocol import SourceDraft, SourceListPage
+
+    work = tmp_path / "work"
+    work.mkdir()
+    settings = Settings(work_dir=str(work))
+    repo = SqliteRepository(tmp_path / "thread.db")
+    service = TaskService(repo, settings)
+    repo.upsert_source_module(module_id="fake", display_name="Fake", enabled=True)
+    repo.upsert_source_credentials("fake", "user", "cipher")
+    host = SourceHost(repo, settings, service, modules_base=tmp_path)
+    caller = threading.get_ident()
+    seen: dict[str, int] = {}
+
+    class _Mod:
+        id = "fake"
+        display_name = "Fake"
+        version = "1"
+        api_version = "1"
+
+        def configure(self, *, login, password, auth_method="password"):
+            seen["configure"] = threading.get_ident()
+
+        def list_statuses(self):
+            seen["statuses"] = threading.get_ident()
+            return [SourceStatusOption("1", "A", True)]
+
+        def list_priorities(self):
+            seen["priorities"] = threading.get_ident()
+            return []
+
+        def list_items(self, page=1, status_filters=None):
+            seen["list"] = threading.get_ident()
+            return SourceListPage(items=[], page=page)
+
+        def get_item(self, external_id):
+            seen["item"] = threading.get_ident()
+            return SourceDraft(
+                external_id=external_id,
+                number=external_id,
+                description="d",
+                priority=1,
+            )
+
+        def download_files(self, *args, **kwargs):
+            return []
+
+    host._by_id["fake"] = type(
+        "L",
+        (),
+        {
+            "config": SourceModuleConfig(module_id="fake", enabled=True),
+            "manifest": None,
+            "module": _Mod(),
+            "load_error": None,
+        },
+    )()
+
+    def get_credentials(module_id):
+        seen["creds"] = threading.get_ident()
+        assert repo.get_source_credentials(module_id) == ("user", "cipher")
+        return "user", "pw"
+
+    def run_network(fn):
+        box: dict[str, object] = {}
+
+        def target() -> None:
+            try:
+                box["value"] = fn()
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join()
+        error = box.get("error")
+        if isinstance(error, BaseException):
+            raise error
+        return box["value"]
+
+    monkeypatch.setattr(host, "get_credentials", get_credentials)
+    host.refresh_catalogs(module_ids=["fake"], run_network=run_network)
+    host.list_items("fake", run_network=run_network)
+    host.get_item("fake", "9", run_network=run_network)
+
+    assert seen["creds"] == caller
+    assert seen["configure"] == caller
+    assert seen["statuses"] != caller
+    assert seen["priorities"] != caller
+    assert seen["list"] != caller
+    assert seen["item"] != caller
+    cache = host.get_catalog("fake")
+    assert cache is not None and cache.error is None
+    repo.close()
+
+
+def test_database_error_is_not_stored_as_catalog_failure(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    work = tmp_path / "work"
+    work.mkdir()
+    settings = Settings(work_dir=str(work))
+    repo = SqliteRepository(tmp_path / "cat-db.db")
+    service = TaskService(repo, settings)
+    host = SourceHost(repo, settings, service, modules_base=tmp_path)
+
+    class _Mod:
+        id = "fake"
+        display_name = "Fake"
+        version = "1"
+        api_version = "1"
+
+        def configure(self, *, login, password, auth_method="password"):
+            return None
+
+        def list_statuses(self):
+            raise sqlite3.ProgrammingError(
+                "SQLite objects created in a thread can only be used in that same thread"
+            )
+
+        def list_priorities(self):
+            return []
+
+        def list_items(self, page=1, status_filters=None):
+            raise AssertionError("unused")
+
+        def get_item(self, external_id):
+            raise AssertionError("unused")
+
+        def download_files(self, *args, **kwargs):
+            return []
+
+    host._by_id["fake"] = type(
+        "L",
+        (),
+        {
+            "config": SourceModuleConfig(module_id="fake", enabled=True),
+            "manifest": None,
+            "module": _Mod(),
+            "load_error": None,
+        },
+    )()
+    monkeypatch.setattr(host, "get_credentials", lambda mid: ("u", "p"))
+    with pytest.raises(sqlite3.ProgrammingError):
+        host.refresh_catalogs(module_ids=["fake"])
+    assert host.get_catalog("fake") is None
+    repo.close()
+
+
+def test_refresh_write_failure_is_service_error(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    from taskmanager.services.source_protocol import SourceDraft
+    from taskmanager.services.task_service import ServiceError
+
+    work = tmp_path / "work"
+    work.mkdir()
+    settings = Settings(work_dir=str(work))
+    repo = SqliteRepository(tmp_path / "write.db")
+    service = TaskService(repo, settings)
+    repo.upsert_source_module(module_id="fake", display_name="Fake", enabled=True)
+    host = SourceHost(repo, settings, service, modules_base=tmp_path)
+
+    class _Mod:
+        id = "fake"
+        display_name = "Fake"
+        version = "1"
+        api_version = "1"
+
+        def configure(self, *, login, password, auth_method="password"):
+            return None
+
+        def list_statuses(self):
+            return []
+
+        def list_priorities(self):
+            return []
+
+        def list_items(self, page=1, status_filters=None):
+            raise AssertionError("unused")
+
+        def get_item(self, external_id):
+            return SourceDraft(
+                external_id=external_id,
+                number=external_id,
+                description="from source",
+                priority=1,
+            )
+
+        def download_files(self, *args, **kwargs):
+            return []
+
+    host._by_id["fake"] = type(
+        "L",
+        (),
+        {
+            "config": SourceModuleConfig(module_id="fake", enabled=True, display_name="Fake"),
+            "manifest": None,
+            "module": _Mod(),
+            "load_error": None,
+        },
+    )()
+    monkeypatch.setattr(host, "get_credentials", lambda mid: ("u", "p"))
+    project = service.create_project("P")
+    task = service.create_task(
+        CreateTaskRequest(
+            project_id=project.id,  # type: ignore[arg-type]
+            number="1",
+            create_folder=False,
+            source_module_id="fake",
+            external_id="1",
+            source_label="Fake",
+        )
+    )
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.ProgrammingError("wrong thread")
+
+    monkeypatch.setattr(service, "update_task", boom)
+    with pytest.raises(ServiceError, match="wrong thread"):
+        host.refresh_task_from_source(task.id)  # type: ignore[arg-type]
+    assert host.catalog_error("fake") is None
+    repo.close()

@@ -232,6 +232,12 @@ class SortableItem(QTableWidgetItem):
         return super().__lt__(other)
 
 
+def _source_module_label(loaded) -> str:
+    """Name shown when the user picks which source module to search."""
+    name = (getattr(loaded.config, "display_name", "") or "").strip()
+    return name or loaded.config.module_id
+
+
 def _first_number_token(text: str) -> str:
     """First whitespace token of selected text, stripped of punctuation/№."""
     tokens = text.split()
@@ -329,6 +335,7 @@ class MainWindow(QMainWindow):
         self._cell_value_menu: QMenu | None = None
         self._search_query = ""
         self._update_thread: QThread | None = None
+        self._finished_update_threads: list[QThread] = []
         self._update_worker: (
             UpdateCheckWorker
             | UpdateDownloadWorker
@@ -1624,14 +1631,14 @@ class MainWindow(QMainWindow):
                 priority=dialog.priority,
                 number=dialog.number,
                 links=dialog.links,
+                run_network=self._source_io(),
             )
             if picker.download_files:
                 try:
-                    self._run_source(
-                        lambda tid=task.id: self.source_host.download_task_files(  # type: ignore[union-attr]
-                            tid,
-                            create_folder_if_missing=True,
-                        )
+                    self.source_host.download_task_files(  # type: ignore[union-attr]
+                        task.id,
+                        create_folder_if_missing=True,
+                        run_network=self._source_io(),
                     )
                 except SourceCancelled:
                     pass
@@ -1681,11 +1688,10 @@ class MainWindow(QMainWindow):
                 if picker.cancel_requested():
                     break
                 try:
-                    draft = self._run_source(
-                        lambda eid=external_id: self.source_host.get_item(
-                            module_id, eid
-                        ),
-                        extra_cancel=picker.cancel_requested,
+                    draft = self.source_host.get_item(
+                        module_id,
+                        external_id,
+                        run_network=self._source_io(picker.cancel_requested),
                     )
                     task = self.source_host.create_task_from_draft(
                         project_id=project_id,
@@ -1695,17 +1701,16 @@ class MainWindow(QMainWindow):
                         create_notes_file=create_notes,
                         by_template=False,
                         download_files=False,
+                        run_network=self._source_io(picker.cancel_requested),
                     )
                     if picker.cancel_requested() or self._shutdown_requested:
                         break
                     if download:
                         try:
-                            self._run_source(
-                                lambda tid=task.id: self.source_host.download_task_files(  # type: ignore[union-attr]
-                                    tid,
-                                    create_folder_if_missing=True,
-                                ),
-                                extra_cancel=picker.cancel_requested,
+                            self.source_host.download_task_files(  # type: ignore[union-attr]
+                                task.id,
+                                create_folder_if_missing=True,
+                                run_network=self._source_io(picker.cancel_requested),
                             )
                         except SourceCancelled:
                             break
@@ -1810,20 +1815,44 @@ class MainWindow(QMainWindow):
             return
         from taskmanager.services.source_protocol import SourceCancelled, SourceModuleError
 
-        for loaded in self.source_host.enabled_modules():
-            module_id = loaded.config.module_id
-            if not module_id:
-                continue
-            try:
-                draft = self._run_source(
-                    lambda mid=module_id: self.source_host.get_item(mid, number)
-                )
-            except SourceCancelled:
-                return
-            except SourceModuleError:
-                continue
-            self._preview_source_item(module_id, draft)
+        modules = [
+            loaded
+            for loaded in self.source_host.enabled_modules()
+            if loaded.config.module_id
+        ]
+        if not modules:
+            self._source_number_not_found(number)
             return
+        if len(modules) == 1:
+            chosen = modules[0]
+        else:
+            labels = [_source_module_label(loaded) for loaded in modules]
+            choice, ok = QInputDialog.getItem(
+                self,
+                "Где искать заявку?",
+                "Где искать заявку?",
+                labels,
+                0,
+                False,
+            )
+            if not ok:
+                return
+            chosen = modules[labels.index(choice)]
+        module_id = chosen.config.module_id
+        try:
+            draft = self.source_host.get_item(
+                module_id,
+                number,
+                run_network=self._source_io(),
+            )
+        except SourceCancelled:
+            return
+        except SourceModuleError:
+            self._source_number_not_found(number)
+            return
+        self._preview_source_item(module_id, draft)
+
+    def _source_number_not_found(self, number: str) -> None:
         QMessageBox.information(
             self, "Открыть заявку", f"Заявка «{number}» не найдена"
         )
@@ -1875,6 +1904,7 @@ class MainWindow(QMainWindow):
                 priority=dialog.priority,
                 number=dialog.number,
                 links=dialog.links,
+                run_network=self._source_io(),
             )
         except Exception as exc:
             if not isinstance(exc, (ServiceError, SourceModuleError)):
@@ -1946,10 +1976,10 @@ class MainWindow(QMainWindow):
             task_count += 1
             logger.debug("UI: download source files task_id=%s", task_id)
             try:
-                saved = self._run_source(
-                    lambda tid=task_id: self.source_host.download_task_files(
-                        tid, create_folder_if_missing=True
-                    )
+                saved = self.source_host.download_task_files(
+                    task_id,
+                    create_folder_if_missing=True,
+                    run_network=self._source_io(),
                 )
             except SourceCancelled:
                 return
@@ -2060,11 +2090,20 @@ class MainWindow(QMainWindow):
         self._abort_source()
 
     def _module_catalog_dead(self, module_id: str) -> bool:
+        from taskmanager.services.source_protocol import SourceCancelled
+
         if self.source_host is None or not module_id:
             return False
-        self._run_source(
-            lambda: self.source_host.refresh_catalogs(module_ids=[module_id])
-        )
+        try:
+            self.source_host.refresh_catalogs(
+                module_ids=[module_id],
+                run_network=self._source_io(),
+            )
+        except SourceCancelled:
+            raise
+        except Exception:
+            logger.warning("catalog probe failed module=%s", module_id, exc_info=True)
+            return False
         return bool(self.source_host.catalog_error(module_id))
 
     def _run_bulk_refresh(self, queue: list[int], *, download: bool) -> None:
@@ -2121,17 +2160,26 @@ class MainWindow(QMainWindow):
                     self._bulk_refresh_progress.setValue(index)
                     continue
                 try:
-                    self._run_source(
-                        lambda tid=task_id: self.source_host.refresh_task_from_source(
-                            tid
-                        )
+                    self.source_host.refresh_task_from_source(
+                        task_id,
+                        run_network=self._source_io(),
                     )
                 except SourceCancelled:
                     cancelled = True
                     break
+                except ServiceError as exc:
+                    logger.warning("Bulk refresh failed task_id=%s: %s", task_id, exc)
+                    errors.append(f"{number}: {exc}")
+                    self._bulk_refresh_progress.setValue(index)
+                    continue
                 except Exception as exc:
                     logger.warning("Bulk refresh failed task_id=%s: %s", task_id, exc)
-                    if self._module_catalog_dead(module_id):
+                    try:
+                        catalog_dead = self._module_catalog_dead(module_id)
+                    except SourceCancelled:
+                        cancelled = True
+                        break
+                    if catalog_dead:
                         dead_modules.add(module_id)
                         label = task.source_label or module_id or "—"
                         module_skips.append(
@@ -2147,19 +2195,29 @@ class MainWindow(QMainWindow):
                     break
                 if download:
                     try:
-                        self._run_source(
-                            lambda tid=task_id: self.source_host.download_task_files(
-                                tid, create_folder_if_missing=True
-                            )
+                        self.source_host.download_task_files(
+                            task_id,
+                            create_folder_if_missing=True,
+                            run_network=self._source_io(),
                         )
                     except SourceCancelled:
                         cancelled = True
                         break
+                    except ServiceError as exc:
+                        logger.warning(
+                            "Bulk download failed task_id=%s: %s", task_id, exc
+                        )
+                        errors.append(f"{number}: файлы — {exc}")
                     except Exception as exc:
                         logger.warning(
                             "Bulk download failed task_id=%s: %s", task_id, exc
                         )
-                        if self._module_catalog_dead(module_id):
+                        try:
+                            catalog_dead = self._module_catalog_dead(module_id)
+                        except SourceCancelled:
+                            cancelled = True
+                            break
+                        if catalog_dead:
                             dead_modules.add(module_id)
                             label = task.source_label or module_id or "—"
                             module_skips.append(
@@ -2825,7 +2883,7 @@ class MainWindow(QMainWindow):
         host = self._update_host()
         host._update_cancel_btn.show()
         host._update_cancel_btn.setEnabled(True)
-        thread = QThread(self)
+        thread = QThread()
         worker = ModuleUpdateCheckWorker(modules)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2834,7 +2892,6 @@ class MainWindow(QMainWindow):
         self._quit_with_worker(thread, worker.succeeded, worker.failed, worker.cancelled)
         worker.cancelled.connect(self._on_module_update_cancelled)
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
         self._update_thread = thread
         self._update_worker = worker
@@ -2892,7 +2949,7 @@ class MainWindow(QMainWindow):
         host._update_progress.setRange(0, 0)
         host._update_label.setText("Загрузка модулей…")
         self._status_progress("Загрузка модулей…")
-        thread = QThread(self)
+        thread = QThread()
         worker = ModuleUpdateDownloadWorker(offers)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2902,7 +2959,6 @@ class MainWindow(QMainWindow):
         self._quit_with_worker(thread, worker.succeeded, worker.failed, worker.cancelled)
         worker.cancelled.connect(self._on_module_update_cancelled)
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
         self._update_thread = thread
         self._update_worker = worker
@@ -2989,7 +3045,7 @@ class MainWindow(QMainWindow):
         self._update_quiet = quiet
         self._on_update_check_done = on_finished
         self._show_update_checking_ui("Проверка обновлений…")
-        thread = QThread(self)
+        thread = QThread()
         worker = UpdateCheckWorker()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2997,7 +3053,6 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_update_check_failed)
         self._quit_with_worker(thread, worker.succeeded, worker.failed)
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
         self._update_thread = thread
         self._update_worker = worker
@@ -3093,7 +3148,7 @@ class MainWindow(QMainWindow):
         host._update_cancel_btn.setEnabled(True)
         self._status_progress("Загрузка обновления…")
 
-        thread = QThread(self)
+        thread = QThread()
         worker = UpdateDownloadWorker(asset, dest)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -3105,7 +3160,6 @@ class MainWindow(QMainWindow):
             thread, worker.succeeded, worker.failed, worker.cancelled
         )
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_update_thread_finished)
         self._update_thread = thread
         self._update_worker = worker
@@ -3229,12 +3283,45 @@ class MainWindow(QMainWindow):
             worker.request_cancel()
 
     def _wait_update_thread(self) -> bool:
-        """True when no update thread is still inside a request."""
+        """Block until QThread::finish has returned.
+
+        ``isRunning()`` is already false while finish() is still destroying the
+        worker. Deleting the QThread in that window crashes in QObject.
+        """
         thread = self._update_thread
-        if thread is None or not thread.isRunning():
+        if thread is None:
             return True
-        self._abort_update_worker()
-        return bool(thread.wait(20000))
+        if thread.isRunning():
+            self._abort_update_worker()
+            thread.quit()
+        if not thread.wait(20000):
+            return False
+        self._release_update_thread(thread)
+        return True
+
+    def _release_update_thread(self, thread: QThread) -> None:
+        """Drop the QThread after it has fully stopped. Call from the GUI thread."""
+        if thread is self._update_thread:
+            self._update_thread = None
+            self._update_worker = None
+            self._download_worker = None
+        try:
+            thread.finished.disconnect(self._on_update_thread_finished)
+        except (RuntimeError, TypeError):
+            pass
+        if thread in self._finished_update_threads:
+            return
+        # Keep the Python wrapper until Qt has deleted the C++ object once.
+        self._finished_update_threads.append(thread)
+
+        def _drop(*_args, thread: QThread = thread) -> None:
+            try:
+                self._finished_update_threads.remove(thread)
+            except ValueError:
+                pass
+
+        thread.destroyed.connect(_drop)
+        thread.deleteLater()
 
     def _abort_source(self) -> None:
         host = self.source_host
@@ -3243,6 +3330,14 @@ class MainWindow(QMainWindow):
         abort = getattr(host, "abort", None)
         if callable(abort):
             abort()
+
+    def _source_io(self, extra_cancel=None):
+        """Worker for one socket call. SQLite stays on this thread, outside it."""
+
+        def run(fn):
+            return self._run_source(fn, extra_cancel=extra_cancel)
+
+        return run
 
     def _run_source(self, fn, *, extra_cancel=None):
         from taskmanager.services.interruptible import run_interruptible
@@ -3297,9 +3392,12 @@ class MainWindow(QMainWindow):
 
     def _on_update_thread_finished(self) -> None:
         sender = self.sender()
-        if sender is self._update_thread:
-            self._update_thread = None
-            self._update_worker = None
+        if not isinstance(sender, QThread):
+            return
+        # finished is emitted inside QThread::finish, before that call returns.
+        if not sender.wait(20000):
+            return
+        self._release_update_thread(sender)
 
     def _on_search_changed(self, text: str) -> None:
         self._search_query = text.strip()
@@ -4211,15 +4309,15 @@ class _TaskDetailTab(QWidget):
             self._on_number_copied()
 
     def _readonly_markdown_page(self, text: str, images_dir: Path | None) -> QWidget:
-        browser = QTextBrowser()
-        browser.setOpenExternalLinks(False)
-        browser.setOpenLinks(False)
-        browser.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        """Same editor as a written field, without typing or saving."""
+        return MarkdownEditor(
+            self,
+            markdown=text or "",
+            images_dir=images_dir,
+            image_preview_width=self._settings.image_preview_width,
+            open_task=self._open_task,
+            read_only=True,
         )
-        browser.setHtml(preview_html(text or "", images_dir=images_dir))
-        return browser
 
     def _field_page(
         self,
@@ -4286,6 +4384,7 @@ class _TaskDetailTab(QWidget):
         page = history_browser_page(
             self._service.repo.list_history(task.id),
             files_dir=self._history_files_dir(),
+            image_preview_width=self._settings.image_preview_width,
         )
         if page is None:
             return self._placeholder("История пуста. Обновите заявку из источника.")

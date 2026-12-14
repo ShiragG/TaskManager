@@ -53,7 +53,7 @@ A named URL or filesystem path attached to a task and stored in SQLite. On the t
 _Avoid_: shortcut, bookmark, reference
 
 **Связанная заявка**:
-Заявка, на которую ссылается текст Описания или Комментария по номеру. Выделив текст и выбрав «Открыть заявку» (Ctrl+O), TaskManager ищет номер сначала локально (в текущем проекте, затем во всех проектах), а если не находит — по включённым модулям через `get_item`; найденное в источнике показывается превью Описания с кнопкой «Добавить» (предзаполненный диалог импорта, без скачивания файлов).
+Заявка, на которую ссылается текст Описания или Комментария по номеру. Выделив текст и выбрав «Открыть заявку» (Ctrl+O), TaskManager ищет номер сначала локально (в текущем проекте, затем во всех проектах). Если локально номера нет и включён один модуль, ищет в нём через `get_item`. Если модулей несколько, спрашивает «Где искать заявку?» и ищет только в выбранном; отмена списка ничего не запрашивает. Нет заявки в выбранном модуле или модуль ответил ошибкой — сообщение «не найдена», следующий модуль сам не опрашивается. Найденное в источнике показывается превью Описания с кнопкой «Добавить» (предзаполненный диалог импорта, без скачивания файлов).
 _Avoid_: Link (именованная ссылка), упоминание, кросс-ссылка
 
 **Work directory**:
@@ -109,7 +109,7 @@ _Avoid_: severity, importance, rank, color
 _Avoid_: приоритет, цвет статуса, подсветка срока, Task Color
 
 **Description** (описание):
-The Task's markdown body. On Import or Refresh from source it may be wholly replaced from a Source item. On a **Вкладка заявки**, Описание of a Task with a source link is read-only: the text can be selected and copied, and the operator's notes stay in Comment. A Task without a source link still edits Описание there. The stored markdown changes on an explicit save, on Import, and on Refresh from source — not when the tab opens.
+The Task's markdown body. On Import or Refresh from source it may be wholly replaced from a Source item. On a **Вкладка заявки**, Описание of a Task with a source link uses the same viewer as the editor and stays read-only: pictures, links, and opening a related task work, the text can be selected and copied in either view, and the text is not edited (a task checkbox does not flip). The operator's notes stay in Comment. A Task without a source link still edits Описание there. The stored markdown changes on an explicit save, on Import, and on Refresh from source — not when the tab opens. An archived task's Описание and Comment use that same read-only viewer.
 _Avoid_: comment, HTML
 
 **Comment** (комментарий):
@@ -161,7 +161,7 @@ A manual overwrite of the mapped Task fields from the Source item. Comment is ne
 _Avoid_: sync, pull all
 
 **История**:
-Последовательность событий элемента источника (дата, имя пользователя, статус, комментарий), снимаемая при Импорте и «Обновить из источника». По умолчанию новые сверху; кнопка на странице переключает на старые сверху и не переписывает снимок. Картинка комментария Okdesk называется как файл в папке файлов источника: если файл уже скачан, страница его показывает, иначе видно имя. Страница только для просмотра и только у заявки с источником.
+Последовательность событий элемента источника (дата, имя пользователя, статус, комментарий), снимаемая при Импорте и «Обновить из источника». По умолчанию новые сверху; кнопка на странице переключает на старые сверху и не переписывает снимок. Картинка в записи — это файл источника, на экране он ведёт себя как картинка в тексте заявки. Файл комментария, который не картинка, — это тоже файл источника в той же папке; в записи он ссылка, двойной щелчок её открывает. Страница только для просмотра и только у заявки с источником.
 _Avoid_: журнал, лог, изменения, аудит, комментарий
 
 **Заметки версии**:
